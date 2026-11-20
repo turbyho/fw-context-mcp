@@ -108,7 +108,6 @@ _WORK_MATERIAL = [
     "experiments/probe.py",
     "CLAUDE.md",
     "AGENTS.md",
-    "LEAN-CTX.md",
     ".claude/skills/example/SKILL.md",
     "_debug_probe.py",
     "docs/examples/raw/notes.md",

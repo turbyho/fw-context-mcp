@@ -12,8 +12,6 @@ venv/
 MEMORY.md
 memory/
 
-.lean-ctx
-
 # Files that "fw-context init" and the AI tools write. They are copies of
 # files in src/fw_context_mcp/data/ or settings of a tool, not sources.
 /.claude/skills/fw-review/
@@ -34,7 +32,6 @@ memory/
 .pytest_cache/
 .coverage
 htmlcov/
-.lean-ctx/
 tests/results/
 
 # Backup and temporary files
