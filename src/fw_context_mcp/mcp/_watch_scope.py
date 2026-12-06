@@ -265,8 +265,12 @@ def read_inotify_quota() -> InotifyQuota | None:
     of each inotify instance of each process of this user: the kernel
     writes one line for each watch.  The read costs no watch, thus the
     daemon can see if a watch fits before it adds one.
+
+    The test is on ``sys.platform`` and not on :data:`PER_DIRECTORY_WATCH`:
+    inotify is a part of Linux, and a type checker can see that the code
+    below (``os.getuid``, ``/proc``) runs only there.
     """
-    if not PER_DIRECTORY_WATCH:
+    if not sys.platform.startswith("linux"):
         return None
     try:
         limit = int(_MAX_USER_WATCHES.read_text(encoding="ascii").strip())

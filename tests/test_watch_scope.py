@@ -25,6 +25,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -433,16 +434,32 @@ class TestAFullQuota:
             _watch_scope, "read_inotify_quota",
             lambda: InotifyQuota(limit=need + 3, used=need * fake.active),
         )
+        # The test changes the tree under this lock, and each walk holds it.
+        # WHY: the walk runs in a thread.  A walk between two of the five
+        # changes sees three new directories or less, which fit the quota,
+        # and it correctly starts a generation over that tree.  Only one
+        # start is what this test expects, thus each walk must see the tree
+        # before or after all five changes (failed on a CI runner of macOS).
+        walk_lock = threading.Lock()
+        walk = _watch_scope.watch_tree
+
+        def _walk_under_lock(*args, **kwargs):
+            with walk_lock:
+                return walk(*args, **kwargs)
+
+        monkeypatch.setattr(_watch_scope, "watch_tree", _walk_under_lock)
 
         async def _body(watch, pending):
             assert await _until(lambda: _watching(watch))
-            for index in range(5):  # more new directories than the quota holds
-                (root / "src" / f"unpacked{index}").mkdir()
+            with walk_lock:
+                for index in range(5):  # more new directories than the quota holds
+                    (root / "src" / f"unpacked{index}").mkdir()
             watch._dirty = True  # the fake watch gives no event of the new directories
             assert await _until(lambda: _marker(db_dir) is not None)
             assert "only the directories of its last start" in read_watch_problem(db_dir)
-            for index in range(5):
-                (root / "src" / f"unpacked{index}").rmdir()
+            with walk_lock:
+                for index in range(5):
+                    (root / "src" / f"unpacked{index}").rmdir()
             assert await _until(lambda: _marker(db_dir) is None and not watch._dirty)
             assert len(fake.starts) == 1
 
