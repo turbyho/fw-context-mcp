@@ -149,6 +149,10 @@ build, from the full check of the build.
   reason. They can miss a changed header, a changed file that the answer
   does not name, or a new source file when the answer is not empty.
   `get_project_status` does the full check.
+- When a watch of the daemon does not work, a dict gets `watch_warning`
+  and a list gets a leading row `{"warning": …, "watch_warning": true}`,
+  also when the index is current. See
+  [`watch_warning`](#watch_warning).
 
 | `index_state` | When | What the caller does |
 |---|---|---|
@@ -3386,6 +3390,17 @@ that succeeded, it asks again only after 24 hours. A request that failed
 writes nothing, thus the next server start tries again. The tool reads
 only the stored answer, thus it never waits for the network. An editable install gets no `update_notice`. To stop the
 check, see [`[updates]`](configuration.md#updates--release-check).
+
+<a id="watch_warning"></a>**`watch_warning`.** A watch of the fw-context daemon does not work: the
+watch of the source files, or the watch of the git directory. A change of
+the project, or a checkout, then starts no index run, and the index can
+become old. The field is not a status. Each answer of a tool carries it
+while the problem lasts, and the `index_message` of `get_project_status`
+names it too. Give the text to
+the user one time: it gives the cause and the repair. Do not run an index
+after each answer. On Linux the usual cause is the inotify watch limit of
+the user (see [File watcher and processes](platforms.md#file-watcher-and-processes)).
+`fw-context watch status` shows the same text in its line `Watch:`.
 
 **`config_warnings`.** A list, one line for each value of a config file
 that fw-context did not use: `<file>: <problem>`. The value of a lower

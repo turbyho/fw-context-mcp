@@ -99,6 +99,14 @@ def cmd_watch_status(args: argparse.Namespace) -> int:
     port_text = f" (port {known[0]})" if known else ""
     print(f"Port file:  {port_file}{port_text}{' (active)' if alive else ''}")
 
+    # A watch of the daemon that does not work: a change of the project
+    # then starts no index run.  The log of the daemon reaches nobody, thus
+    # the status names the problem (``mcp.shared.watch_problem``).
+    from ..mcp.shared.watch_problem import read_watch_problem
+
+    watch_problem = read_watch_problem(db_dir)
+    print(f"Watch:      {'not working: ' + watch_problem if watch_problem else 'working' if alive else '-'}")
+
     # Modified files count
     db_path = db_dir / "index.db"
     if db_path.exists():

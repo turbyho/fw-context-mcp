@@ -550,7 +550,7 @@ class TestTheStartOfTheDaemon:
         async def _socket(db_dir, on_ping):
             return _Server(), db_dir / "daemon.port"
 
-        async def _idle_watch(*args) -> None:
+        async def _idle_watch(*args, **kwargs) -> None:
             await args[-2].wait()  # the shutdown event
 
         seen: dict = {}
@@ -590,6 +590,21 @@ class TestTheStartOfTheDaemon:
         assert seen["marker"] is False
         assert not dead.exists(), "the file of a dead writer stayed"
         assert live.exists(), "the file of a live writer went away"
+
+    def test_the_start_removes_the_watch_problem_of_a_killed_daemon(self, monkeypatch, tmp_path):
+        """A killed daemon leaves its watch problem, and a live process can get its old PID."""
+        import json
+
+        from fw_context_mcp.mcp.shared.watch_problem import WATCH_PROBLEM_MARKER, read_watch_problem
+
+        marker = tmp_path / WATCH_PROBLEM_MARKER
+        marker.write_text(json.dumps({"pid": os.getppid(), "problems": ["old"]}), encoding="utf-8")
+        assert read_watch_problem(tmp_path) == "old"
+
+        self._start(monkeypatch, tmp_path)
+
+        assert read_watch_problem(tmp_path) is None
+        assert not marker.exists()
 
     def test_a_failed_stop_listener_cleans_up_the_daemon(self, monkeypatch, tmp_path):
         """On Windows the stop listener raises OSError for a stop event that exists already.
@@ -878,22 +893,6 @@ class TestTheStateThatOtherProcessesRead:
         assert f"Index:      {line}\n" in capsys.readouterr().out
 
 
-class TestTheWatchErrors:
-    def test_a_failure_that_repeats_is_one_warning(self, caplog):
-        from fw_context_mcp.mcp import daemon as daemon_mod
-
-        errors = daemon_mod._WatchErrors(DLOG, "the tree")
-        with caplog.at_level(logging.DEBUG, logger="test.daemon"):
-            for _ in range(3):
-                errors.report(OSError("inotify limit"))
-            errors.report(OSError("another failure"))
-            errors.clear()
-            errors.report(OSError("another failure"))
-
-        levels = [record.levelno for record in caplog.records]
-        assert levels == [logging.WARNING, logging.DEBUG, logging.DEBUG, logging.WARNING, logging.WARNING]
-
-
 class TestTheHeadWatcher:
     @staticmethod
     def _watch(monkeypatch, head: Path, batches: list, before_each=None) -> tuple[bool, list]:
@@ -930,7 +929,10 @@ class TestTheHeadWatcher:
 
         monkeypatch.setattr(watchfiles, "awatch", _fake_awatch)
         monkeypatch.setattr(git_context, "head_path", lambda root: head if head.parent.is_dir() else None)
-        asyncio.run(asyncio.wait_for(daemon_mod._watch_head(head.parent.parent, pending, shutdown, DLOG), timeout=10))
+        asyncio.run(asyncio.wait_for(daemon_mod._watch_head(
+            head.parent.parent, pending, shutdown, DLOG,
+            problems=daemon_mod.WatchProblems(head.parent.parent, DLOG),
+        ), timeout=10))
         return pending.is_set(), watched
 
     @staticmethod
@@ -1020,7 +1022,9 @@ class TestTheHeadWatcher:
         monkeypatch.setattr(git_context, "_NO_GIT_RECHECK_S", 0.01)
 
         async def _scenario() -> bool:
-            task = asyncio.create_task(daemon_mod._watch_head(tmp_path, pending, shutdown, DLOG))
+            task = asyncio.create_task(daemon_mod._watch_head(
+                tmp_path, pending, shutdown, DLOG, problems=daemon_mod.WatchProblems(tmp_path, DLOG),
+            ))
             await asyncio.sleep(0.1)
             assert not pending.is_set()
             head.parent.mkdir()
@@ -1080,7 +1084,9 @@ class TestTheHeadWatcher:
         async def _scenario() -> bool:
             shutdown = asyncio.Event()
             pending = asyncio.Event()
-            task = asyncio.create_task(daemon_mod._watch_head(tmp_path, pending, shutdown, DLOG))
+            task = asyncio.create_task(daemon_mod._watch_head(
+                tmp_path, pending, shutdown, DLOG, problems=daemon_mod.WatchProblems(tmp_path, DLOG),
+            ))
             try:
                 return await self._until_flag(pending, self._switcher(tmp_path))
             finally:
@@ -1109,7 +1115,9 @@ class TestTheHeadWatcher:
         async def _scenario() -> tuple[bool, bool]:
             shutdown = asyncio.Event()
             pending = asyncio.Event()
-            task = asyncio.create_task(daemon_mod._watch_head(tmp_path, pending, shutdown, DLOG))
+            task = asyncio.create_task(daemon_mod._watch_head(
+                tmp_path, pending, shutdown, DLOG, problems=daemon_mod.WatchProblems(tmp_path, DLOG),
+            ))
             try:
                 assert await self._until_flag(pending, self._switcher(tmp_path)), "no watch at the start"
                 await asyncio.sleep(0.3)  # the batch of that checkout ends

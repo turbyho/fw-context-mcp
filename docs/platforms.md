@@ -149,6 +149,39 @@ reaches these programs too.
 
 To restart the daemon on each platform, run `fw-context watch restart`.
 
+### What the daemon watches
+
+The daemon starts an index run when a C/C++ source file or header of the
+project changes. It ignores the build output (`build/`, `.pio/`,
+`.fw-context/`, and the build directories of the build system), `.git/`,
+and the directories of tools such as `.venv/`, `node_modules/` and
+`__pycache__/`. These names apply to the path in the project, not to the
+directories above the project root.
+
+The platforms watch the project in a different way:
+
+| Platform | Watch |
+|---|---|
+| Linux | One inotify watch for each directory that can hold a source file. The daemon does not watch the ignored directories. |
+| macOS, Windows | One watch of the full project tree. The cost of this watch does not change with the number of directories. |
+
+On Linux, the inotify watches of all programs of a user share one limit,
+`fs.inotify.max_user_watches`. When the watch of the daemon does not fit
+in the limit, the daemon does not start it, and it does not fill the
+limit for the other programs. Each answer of a tool then gives
+`watch_warning` with the number of watches that is necessary (see
+[`watch_warning`](tools.md#watch_warning)). To set a higher limit:
+
+```bash
+sudo sysctl fs.inotify.max_user_watches=<value>
+```
+
+To keep the value after a restart, put the line
+`fs.inotify.max_user_watches=<value>` into a file in `/etc/sysctl.d/`.
+The daemon starts the watch when the limit, the free watches or the
+directories of the project change. Until then, run `fw-context index`
+after a change of the code.
+
 ## Windows
 
 - **Python.** Use Python 3.11 or later from python.org or from

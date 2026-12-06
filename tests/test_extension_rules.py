@@ -117,15 +117,15 @@ class TestTheWatcherUsesTheSameRules:
 
     @pytest.mark.parametrize("ext", [".c", ".C", ".cpp", ".c++", ".h", ".hpp", ".tcc", ".hh"])
     def test_a_source_or_header_is_watched(self, ext: str):
-        from fw_context_mcp.mcp.daemon import _is_source_file
+        from fw_context_mcp.mcp._watch_scope import is_source_file
 
-        assert _is_source_file(f"/proj/src/file{ext}")
+        assert is_source_file(f"/proj/src/file{ext}", (Path("/proj"),), ())
 
     @pytest.mark.parametrize("ext", [".o", ".txt", ".md", ".json"])
     def test_anything_else_is_not_watched(self, ext: str):
-        from fw_context_mcp.mcp.daemon import _is_source_file
+        from fw_context_mcp.mcp._watch_scope import is_source_file
 
-        assert not _is_source_file(f"/proj/src/file{ext}")
+        assert not is_source_file(f"/proj/src/file{ext}", (Path("/proj"),), ())
 
     @pytest.mark.parametrize("patterns", [None, [], ["BUILD/"]])
     def test_the_output_of_a_build_of_fw_context_is_not_watched(self, patterns):
@@ -134,8 +134,8 @@ class TestTheWatcherUsesTheSameRules:
         A failed build would otherwise start the next build without end.  The
         patterns of a manifest older than v0.29.0 hold no `.fw-context/`.
         """
-        from fw_context_mcp.mcp.daemon import _is_source_file
+        from fw_context_mcp.mcp._watch_scope import is_source_file
 
-        assert not _is_source_file(
-            "/proj/.fw-context/build/default/out/mbed_config.h", patterns
+        assert not is_source_file(
+            "/proj/.fw-context/build/default/out/mbed_config.h", (Path("/proj"),), patterns or ()
         )

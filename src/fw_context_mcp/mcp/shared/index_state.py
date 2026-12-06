@@ -214,6 +214,10 @@ def annotate_index_state(result, kw: dict):
     resolved gets nothing, because the handler already gave the error that
     explains it.  An error of the database or of a file gives the answer
     without a state, and a log record.
+
+    A watch of the daemon that does not work adds ``watch_warning``
+    (:func:`with_watch_warning`), also to an answer of a current index:
+    the next change of the project then starts no index run.
     """
     from ...utils import resolve_project_root
     from .context import _db_path
@@ -224,12 +228,35 @@ def annotate_index_state(result, kw: dict):
     except (RuntimeError, ValueError, OSError):
         return result
     try:
-        return _annotate(result, kw, root, db_path)
+        annotated = _annotate(result, kw, root, db_path)
     except (sqlite3.Error, OSError, RuntimeError, ValueError):
         # Not the handler: its answer is complete, and the state is only a
         # note on it.
         log.warning("The state of the index of %s is not known", root, exc_info=True)
+        annotated = result
+    return with_watch_warning(annotated, db_path.parent)
+
+
+def with_watch_warning(result, db_dir: Path):
+    """Add the text of a watch problem of the daemon of *db_dir* to the answer *result*.
+
+    A dict gets ``watch_warning``.  A list gets a leading record
+    ``{"warning": ..., "watch_warning": True}``.  No problem, no change.
+
+    WHY each answer, and not only ``get_project_status`` (decision of the
+    user, 2026-12-06): a watch can stop after the LLM called the status,
+    and the log of the daemon reaches nobody.
+    """
+    from .watch_problem import read_watch_problem
+
+    text = read_watch_problem(db_dir)
+    if text is None:
         return result
+    if isinstance(result, list):
+        return [{"warning": text, "watch_warning": True}, *result]
+    if isinstance(result, dict):
+        return {**result, "watch_warning": text}
+    return result
 
 
 def _annotate(result, kw: dict, root: Path, db_path: Path):

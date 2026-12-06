@@ -85,7 +85,7 @@ from ..shared.context import (
     get_executor,
     invalidate_executor,
 )
-from ..shared.index_state import RUN_STATES, WAIT_ADVICE, index_state, manifest_reason
+from ..shared.index_state import RUN_STATES, WAIT_ADVICE, index_state, manifest_reason, with_watch_warning
 from ..shared.stale import (
     MACRO_NO_ANSWER_ACTION,
     POST_PROCESSING_REASON,
@@ -1651,7 +1651,10 @@ def get_project_status(
         "full"), vec_available (bool), vec_error (str, optional),
         client_restart_required (bool, optional — only when True),
         client_restart_reason (str, optional — with the field above),
-        update_notice (str, optional — a newer release is on PyPI)}
+        update_notice (str, optional — a newer release is on PyPI),
+        watch_warning (str, optional — a watch of the fw-context daemon does
+        not work, thus a change of the project starts no index run; give
+        the text to the user, it names the repair)}
 
         A project of ONE build also gets the fields of that build at the
         top level: indexed_at (str — "YYYY-MM-DD HH:MM:SS" in UTC, the
@@ -1720,6 +1723,28 @@ def _project_state(project_root: str | None, fast: bool) -> dict:
     target = _index_target(project_root)
     if isinstance(target, dict):
         return target
+    return _with_watch_note(_index_state_of(target, fast), target)
+
+
+def _with_watch_note(result: dict, target: _IndexTarget) -> dict:
+    """Add ``watch_warning`` when a watch of the daemon of *target* does not work.
+
+    The status tool does not pass through the wrapper that adds the field
+    to each other answer (``index_state.with_watch_warning``), thus it adds
+    the field here.  ``index_message`` names it too: a change of the
+    project then starts no index run, and the index can become old.
+    """
+    noted = with_watch_warning(result, target.db_path.parent)
+    if noted is not result and "index_message" in noted:
+        noted["index_message"] = (
+            "A watch of the fw-context daemon does not work (see watch_warning): a change "
+            f"of the project starts no index run. {noted['index_message']}"
+        )
+    return noted
+
+
+def _index_state_of(target: _IndexTarget, fast: bool) -> dict:
+    """Return the state of the index of *target* (see :func:`get_project_status`)."""
 
     def _query(conn, _config_hash):
         # Before the first read of a build row: a row of an older version

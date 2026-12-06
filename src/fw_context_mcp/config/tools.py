@@ -464,6 +464,12 @@ wording.
 the installed one. Tell the operator one time. Do NOT upgrade fw-context
 yourself: the operator knows the tool that installed it.
 
+`watch_warning` is not a status either. A watch of the fw-context daemon
+does not work, thus a change of the project starts no index run. Each
+answer carries it (a dict: the key, a list: a leading row) while the
+problem lasts. Give the text to the operator one time: it names the
+repair. Do NOT reindex after each answer.
+
 ### LLM setup
 
 `check_ollama` tells if the LLM works; give its `message` to the operator.

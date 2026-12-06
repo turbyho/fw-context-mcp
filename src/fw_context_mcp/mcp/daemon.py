@@ -107,9 +107,10 @@ from ..exit_codes import EXIT_ALREADY_RUNNING, EXIT_SUPERSEDED
 from ..file_lock import ProbedLock
 from ..indexer.db._locking import index_run_lock_held
 from ..processes import STOP_TOKEN_ENV, install_stop_listener, is_valid_pid, new_stop_token, parse_pid, request_stop
-from ..utils import HEADER_EXTENSIONS, O_NOFOLLOW, TU_EXTENSIONS, remove_file, remove_stale_tmp, write_text_atomic
+from ..utils import O_NOFOLLOW, remove_file, remove_stale_tmp, write_text_atomic
 from .background import PENDING_MARKER
 from .shared.pid_file import PidFile
+from .shared.watch_problem import WATCH_PROBLEM_MARKER, WatchProblems, remove_watch_problem_if_ours
 
 log = logging.getLogger(__name__)
 
@@ -141,23 +142,6 @@ _HELD_POLL_S = 2.0  # How often the loop looks if the other process released the
 #: this (``cli._watch._stop_wait_s``): a kill of the daemon in that wait
 #: left the run, its markers and its PID file.
 RUN_STOP_WAIT_S = 10.0
-
-# ── Watched file extensions ──────────────────────────────────────────────────
-# What the watcher reacts to: a translation unit or a header, by the
-# compiler rules.  The hand-written set this replaced was missing `.c++`,
-# `.tcc` and every uppercase form — measured against the real manifests,
-# `.tcc` alone appears 3 to 18 times per project.
-#
-# Extension-less headers stay out: the compiler has no rule for them, so
-# they belong to the derived set of the project rather than here.
-_SOURCE_EXTS_WATCH: frozenset[str] = TU_EXTENSIONS | HEADER_EXTENSIONS
-# `.fw-context/` holds the output of the automatic build (generated
-# headers).  A file that fw-context writes itself must never start an index
-# run: a build that fails would then start the next build without end.  The
-# manifest patterns hold `.fw-context/` too, but an index older than v0.29.0
-# has no such pattern, and a daemon without a manifest has none at all.
-_EXCLUDE_RX = re.compile(r"(/\.git/|/\.pio/|/build/|/\.fw-context/|/__pycache__/|/node_modules/)")
-
 
 # ── Public helpers ───────────────────────────────────────────────────────────
 
@@ -451,6 +435,11 @@ async def daemon_main(project_root: Path) -> None:
     # The startup check of the reindex loop finds that work again.
     # remove_file: on Windows an MCP server can read the marker just now.
     remove_file(db_dir / PENDING_MARKER)
+    # The same for the marker of the watch problems: only the daemon that
+    # holds the lock writes it, and a marker of a killed daemon whose PID
+    # another process got reads as a watch that does not work.  The watches
+    # of this daemon write it again when they fail.
+    remove_file(db_dir / WATCH_PROBLEM_MARKER)
     # A kill between the write and the rename of a marker leaves its
     # temporary file (`PidFile.write`).  Only the file of a dead writer goes.
     remove_stale_tmp(db_dir)
@@ -506,11 +495,11 @@ async def daemon_main(project_root: Path) -> None:
         # port.
         _setup_signal_handlers(shutdown)
 
-        # Load the build-dir exclusion patterns from the manifest (derived
-        # from SDK detection and the ``[index] exclude_paths`` config).  They
-        # supplement the hardcoded _EXCLUDE_RX during change filtering.  This
-        # runs before the initial index, because the watcher starts first and
-        # reads this list.
+        # Load the build-dir exclusion patterns from the manifest (the
+        # builder gives them, ``build_dir_patterns_with_fw_context`` adds
+        # ``.fw-context/``).  They supplement the fixed rule of
+        # ``_watch_scope.is_excluded``.  This runs before the initial index,
+        # because the watcher starts first and reads this list.
         build_patterns = await asyncio.get_running_loop().run_in_executor(
             None, _load_build_patterns, db_dir
         )
@@ -519,12 +508,15 @@ async def daemon_main(project_root: Path) -> None:
         # as long as any other index run, thus a watcher that starts after it
         # loses each edit that a user makes while it runs.
         pending = _PendingWork(db_dir)
+        # A watch that cannot start goes to the marker that each answer of a
+        # tool reads: the log of the daemon reaches nobody.
+        problems = WatchProblems(db_dir, dlog)
         watch_task = asyncio.create_task(
-            _watch_changes(project_root, build_patterns, pending, shutdown, dlog)
+            _watch_changes(project_root, build_patterns, pending, shutdown, dlog, problems=problems)
         )
         # A checkout changes HEAD, and HEAD is outside of the files that the
         # watcher above reacts to (and outside of the tree for a worktree).
-        head_task = asyncio.create_task(_watch_head(project_root, pending, shutdown, dlog))
+        head_task = asyncio.create_task(_watch_head(project_root, pending, shutdown, dlog, problems=problems))
 
         def _set_index_run(run: _IndexRun | None) -> None:
             """Publish the running subprocess, thus the cleanup can stop it."""
@@ -568,38 +560,14 @@ async def daemon_main(project_root: Path) -> None:
 # ── Change watcher ───────────────────────────────────────────────────────────
 
 
-class _WatchErrors:
-    """Log the first failure of a watch as a warning, and the same failure again at debug level.
-
-    WHY: a watch that cannot start fails again on each retry, every 5 s.
-    The limit of inotify instances of the user (128 on many systems) is
-    such a cause, and the daemon has two watches.  A warning for each
-    retry wrote 720 lines an hour, and the first line says all of it.
-    A watch that works again (:meth:`clear`) makes the next failure a
-    warning again.
-    """
-
-    def __init__(self, dlog: logging.LoggerAdapter, where: str) -> None:
-        self._dlog = dlog
-        self._where = where
-        self._last: str | None = None
-
-    def report(self, exc: BaseException) -> None:
-        text = f"{type(exc).__name__}: {exc}"
-        level = logging.DEBUG if text == self._last else logging.WARNING
-        self._dlog.log(level, "watchfiles error on %s: %s", self._where, text)
-        self._last = text
-
-    def clear(self) -> None:
-        self._last = None
-
-
 async def _watch_changes(
     project_root: Path,
     build_patterns: list[str],
     pending: asyncio.Event,
     shutdown: asyncio.Event,
     dlog: logging.LoggerAdapter,
+    *,
+    problems: WatchProblems,
 ) -> None:
     """Set *pending* for each C/C++ change under *project_root*, until shutdown.
 
@@ -612,35 +580,23 @@ async def _watch_changes(
     This task lives as long as the daemon, thus it keeps those edits as a
     flag that the reindex loop reads when the current run stops.
 
-    ``awatch`` gets *shutdown* as its ``stop_event``, thus it returns as soon
-    as the daemon stops, and does not wait for the Rust timeout.
-
     *build_patterns* is read for each change, thus the caller can refresh the
     list in place after an index run writes a new manifest.
-    """
-    from watchfiles import awatch
 
-    errors = _WatchErrors(dlog, str(project_root))
-    while not shutdown.is_set():
-        try:
-            async for changes in awatch(
-                project_root,
-                debounce=int(_DEBOUNCE_S * 1000),
-                recursive=True,
-                rust_timeout=_WATCH_TIMEOUT * 1000,
-                yield_on_timeout=True,
-                stop_event=shutdown,
-            ):
-                if shutdown.is_set():
-                    return
-                errors.clear()
-                for _, changed_path_str in changes:
-                    if _is_source_file(changed_path_str, build_patterns):
-                        pending.set()
-                        break
-        except (OSError, RuntimeError) as exc:
-            errors.report(exc)
-            await asyncio.sleep(5)
+    :class:`_tree_watch.TreeWatch` does the work: which directories get a
+    watch, and what happens when the watch cannot start.  *problems* gets
+    such a problem, for the LLM.
+    """
+    from ._tree_watch import TreeWatch
+
+    await TreeWatch(
+        project_root, build_patterns, pending, shutdown, dlog, problems,
+        debounce_ms=int(_DEBOUNCE_S * 1000), timeout_s=_WATCH_TIMEOUT,
+    ).run()
+
+
+#: The name of the watch of HEAD in the marker of the watch problems.
+_HEAD_WATCH = "head"
 
 
 async def _watch_head(
@@ -648,6 +604,8 @@ async def _watch_head(
     pending: asyncio.Event,
     shutdown: asyncio.Event,
     dlog: logging.LoggerAdapter,
+    *,
+    problems: WatchProblems,
 ) -> None:
     """Set *pending* for each change of the file HEAD of *project_root*, until shutdown.
 
@@ -689,13 +647,17 @@ async def _watch_head(
     On a file system that gives a directory another inode at each stat
     (some FUSE file systems), the watch starts again at each output.  The
     checkout still reaches the daemon.
+
+    A watch that cannot start goes to *problems*, for the LLM: a checkout
+    then starts no run.  The task tries again every 5 s: the watch needs
+    one inotify watch, thus a try costs nearly nothing.
     """
     from watchfiles import Change, awatch
 
     from ..indexer.git_context import _NO_GIT_RECHECK_S, head_label, head_path, read_head
+    from ._watch_scope import is_watch_limit_error
 
     loop = asyncio.get_running_loop()
-    errors = _WatchErrors(dlog, f"the git directory of {project_root}")
     # The checkout that this task saw last.  The startup check compares the
     # index with the checkout of the start, thus the task starts from it.
     seen = await loop.run_in_executor(None, read_head, project_root)
@@ -733,7 +695,7 @@ async def _watch_head(
             ):
                 if shutdown.is_set():
                     return
-                errors.clear()
+                problems.clear(_HEAD_WATCH)
                 await _follow()
                 # The deletion of the directory itself is necessary too: a
                 # new directory can get the inode of the old one.
@@ -743,7 +705,13 @@ async def _watch_head(
                     dlog.info("The git directory %s went away — looking for HEAD again", git_dir)
                     break
         except (OSError, RuntimeError) as exc:
-            errors.report(exc)
+            problems.report(
+                _HEAD_WATCH,
+                "limit" if is_watch_limit_error(exc) else f"error:{type(exc).__name__}",
+                "The fw-context daemon cannot watch the git directory of this project "
+                f"({type(exc).__name__}: {exc}). A checkout does not start an index run. "
+                "The daemon tries again every 5 s. After a checkout, run `fw-context index`.",
+            )
             await asyncio.sleep(5)
 
 
@@ -1123,28 +1091,10 @@ async def _cleanup_daemon(
     # Work that this daemon did not start goes with it.  The startup check
     # of the next daemon finds it again.
     PidFile(port_file.parent / PENDING_MARKER).unlink_if_ours()
+    # The problems of the watches of this daemon end with it.
+    remove_watch_problem_if_ours(port_file.parent)
     _cleanup_files(port_file, pid_file)
     watcher_lock.close()
-
-
-def _is_source_file(path_str: str, build_patterns: list[str] | None = None) -> bool:
-    """Return True when *path_str* is a C/C++ source file outside excluded dirs.
-
-    Uses hardcoded ``_EXCLUDE_RX`` as baseline and supplements with
-    *build_patterns* from the project manifest when available (derived
-    from SDK detection and ``[index] exclude_paths`` config).
-    """
-    p = Path(path_str)
-    if p.suffix not in _SOURCE_EXTS_WATCH:
-        return False
-    # _EXCLUDE_RX and the build patterns use "/", as the index keys do
-    # (path_key).  watchfiles gives a path of the system: "\\" on Windows.
-    posix = p.as_posix()
-    if _EXCLUDE_RX.search(posix):
-        return False
-    if build_patterns and any(pat in posix for pat in build_patterns):
-        return False
-    return True
 
 
 def _load_build_patterns(db_dir: Path) -> list[str]:

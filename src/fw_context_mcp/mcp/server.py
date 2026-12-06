@@ -937,6 +937,11 @@ mcp = FastMCP(
         "  • update_notice — NOT a status. PyPI has a newer fw-context than the\n"
         "    installed one. Tell the operator one time. Do NOT upgrade it\n"
         "    yourself: the operator knows the tool that installed it.\n"
+        "  • watch_warning — NOT a status. A watch of the fw-context daemon does\n"
+        "    not work, thus a change of the project starts no index run. Each\n"
+        "    answer carries it (a dict: the key, a list: a leading row) while the\n"
+        "    problem lasts. Give the text to the operator one time: it names the\n"
+        "    repair. Do NOT reindex after each answer.\n"
         '  • status="not_initialized" — project not set up. ASK the operator:\n'
         '    "Initialize fw-context? Runs `fw-context init` — creates project ID,\n'
         "    config files (.fw-context/config.toml), and registers with AI tools.\"\n"

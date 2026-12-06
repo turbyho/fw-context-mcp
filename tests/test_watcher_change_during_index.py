@@ -187,18 +187,26 @@ class TestWatcherTask:
 
         monkeypatch.setattr(watchfiles, "awatch", _fake_awatch)
         asyncio.run(
-            daemon_mod._watch_changes(tmp_path, [], pending, shutdown, DLOG)
+            daemon_mod._watch_changes(
+                tmp_path, [], pending, shutdown, DLOG, problems=daemon_mod.WatchProblems(tmp_path, DLOG),
+            )
         )
         return pending.is_set()
 
     def test_a_header_change_sets_the_flag(self, monkeypatch, tmp_path: Path):
-        assert self._run_watcher(monkeypatch, tmp_path, "/p/src/led.h") is True
+        assert self._run_watcher(monkeypatch, tmp_path, str(tmp_path / "src" / "led.h")) is True
 
     def test_a_document_change_does_not_set_the_flag(self, monkeypatch, tmp_path: Path):
-        assert self._run_watcher(monkeypatch, tmp_path, "/p/README.md") is False
+        assert self._run_watcher(monkeypatch, tmp_path, str(tmp_path / "README.md")) is False
 
     def test_a_build_dir_change_does_not_set_the_flag(self, monkeypatch, tmp_path: Path):
-        assert self._run_watcher(monkeypatch, tmp_path, "/p/build/gen.cpp") is False
+        assert self._run_watcher(monkeypatch, tmp_path, str(tmp_path / "build" / "gen.cpp")) is False
+
+    def test_a_project_in_a_directory_named_build_gets_its_changes(self, monkeypatch, tmp_path: Path):
+        """The rule reads the path in the project: `/build/` above the root is not a match."""
+        root = tmp_path / "build" / "proj"
+        root.mkdir(parents=True)
+        assert self._run_watcher(monkeypatch, root, str(root / "src" / "main.c")) is True
 
 
 class TestStopWatcher:
