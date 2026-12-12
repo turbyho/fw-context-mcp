@@ -25,7 +25,8 @@ Subpackage layout:
 - ``settings.py`` — dataclass definitions, validation, ``load()``
 - ``_toml_editor.py`` — atomic TOML writes (init, configure-llm)
 - ``global_db.py`` — cross-project registry at ``~/.fw-context/projects.db``
-- ``tools.py`` — AI tool detection and instruction injection
+- ``tools.py`` — the registry of the AI tools: MCP registration and instruction targets
+- ``_ai_tools.py`` — the selection of the AI tools (``[ai_tools]``); fw-context detects none
 """
 
 from .settings import (

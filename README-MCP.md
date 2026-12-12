@@ -71,7 +71,7 @@ claude mcp add --scope user fw-context ~/.fw-context/.venv/bin/fw-context-mcp
 claude mcp add --scope user fw-context $HOME\.fw-context\.venv\Scripts\fw-context-mcp.exe
 ```
 
-Run `fw-context init` to do this automatically. This command also adds usage instructions to `CLAUDE.md` of the project (the default `--scope project`). With `--scope global`, it writes them to `~/.claude/CLAUDE.md`. With `--scope all`, it writes them to the two files.
+Run `fw-context ai-tools enable claude-code`, then `fw-context init`, to do this automatically. `fw-context init` sets up only the AI tools that you select. It also adds usage instructions to `CLAUDE.md` of the project (the default `--scope project`). With `--scope global`, it writes them to `~/.claude/CLAUDE.md`. With `--scope all`, it writes them to the two files.
 
 ### OpenCode
 

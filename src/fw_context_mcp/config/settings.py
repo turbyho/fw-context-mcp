@@ -237,6 +237,19 @@ num_ctx = 16384
 # [llm.profiles.deepseek]
 # provider = "deepseek"
 # model = "deepseek-flash"
+
+# ── AI tools ──
+# The AI tools that you use on this machine.  'fw-context init' sets up only
+# these: the MCP registration, the instruction files, the skills and the
+# agents.  fw-context does not detect the tools.  'fw-context ai-tools
+# enable <id>' and 'fw-context ai-tools disable <id>' write this table.
+# A project changes one tool in its .fw-context/local.toml.
+# [ai_tools]
+# claude-code = true
+# opencode = false
+# kilocode = false
+# codex = false
+# cursor = false
 """
 
 _PROJECT_DEFAULTS_TEMPLATE = """\
@@ -405,6 +418,13 @@ _PROJECT_LOCAL_DEFAULTS_TEMPLATE = """\
 
 [index]
 # db_dir = "~/.fw-context/index"   # where to store the SQLite index database
+
+# ── AI tools ──
+# The global config selects the AI tools of this machine.  A key here
+# changes one tool for this project only: false writes no file of that tool
+# into this project.  'fw-context ai-tools disable <id> --project' writes it.
+# [ai_tools]
+# cursor = false
 """
 
 
@@ -1089,8 +1109,10 @@ _UPDATES_FIELDS: list[tuple[str, str, str]] = [
 
 # "updates" is known although _from_dict does not read it: load() reads the
 # global file too, and must not report [updates] there as a typo.
-# load_update_settings() reads the section.
-_KNOWN_SECTIONS: set[str] = {"project", "build", "index", "llm", "cache_server", "call_graph", "updates"}
+# load_update_settings() reads the section.  "ai_tools" is known in the same
+# way: _ai_tools.read_selection() reads it, from the global config and from
+# local.toml only.
+_KNOWN_SECTIONS: set[str] = {"project", "build", "index", "llm", "cache_server", "call_graph", "updates", "ai_tools"}
 
 # BuildConfig attribute name → merge semantics classification lives in
 # indexer/build.py; this module maps TOML keys → attribute names for the
@@ -1421,7 +1443,8 @@ def config_value_problems(layer: dict, *, global_file: bool = True, project_file
             problems.append(ValueProblem(
                 (name,), f"'{name}' must be a table ([{name}]), not {_toml_type(layer[name])}",
                 # [updates] holds only a key of _TUNING_KEYS, and load does not read it.
-                critical=name != "updates",
+                # [ai_tools] changes no index and no query (_ai_tools.value_problems).
+                critical=name not in ("updates", "ai_tools"),
             ))
     for section, fields in _CHECKED_SECTIONS:
         table = layer.get(section)
@@ -1441,6 +1464,11 @@ def config_value_problems(layer: dict, *, global_file: bool = True, project_file
     graph = layer.get("call_graph")
     if isinstance(graph, dict):
         _call_graph_problems(graph, problems, project_file=project_file)
+    from ._ai_tools import value_problems as ai_tools_problems
+
+    # In the home directory, config.toml of the project is the global
+    # config (see load): the table belongs there, thus it is no team file.
+    problems += ai_tools_problems(layer, in_team_file=project_file and not global_file)
     return problems
 
 
@@ -1825,9 +1853,11 @@ def _check_layer(layer: dict, path: Path, warnings: list[str], *, global_file: b
             # is only not used (config._model_list).
             # A rule of the SDK model, and the removed key dispatch_bridges,
             # have none either: the indexer leaves them out.
+            # A value of [ai_tools] has none either: an unknown tool has no
+            # state, and the table of a team file selects nothing.
             in_list = problem.keys[:2] in (
                 ("llm", "models"), ("llm", "embed_models"), ("call_graph", "sdk"), ("call_graph", "dispatch_bridges"),
-            )
+            ) or problem.keys[:1] == ("ai_tools",)
             log.warning(
                 "%s: %s. %s %s",
                 path, problem.message,

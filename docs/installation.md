@@ -485,6 +485,11 @@ Update fw-context with the tool that installed it:
 `make install`. After an update, restart the AI assistant: the MCP server
 is a child process of the assistant, and it runs the old code until then.
 
+An update from a release before the selection of the AI tools (a release
+that detected them) has no selection. `fw-context init` then writes no file
+of an AI tool, and updates none, until you select the tools. See
+[Select the AI tools](#select-the-ai-tools).
+
 An update from a release that used the `libclang` package leaves that
 package installed. Run `fw-context doctor --fix`: it removes the old
 package and installs `libclang-ng` again. See [libclang](#libclang).
@@ -569,7 +574,9 @@ fw-context, thus do them before step 3.
    directory `.fw-context`, the section between the `fw-context` markers
    in `CLAUDE.md` or `AGENTS.md`, and the agents and skills of
    fw-context in `.claude`, `.opencode`, `.kilo`, `.codex`, `.cursor`
-   and `.agents`.
+   and `.agents`. `fw-context init` wrote only the files of the AI tools
+   that were selected; a release that detected the tools wrote the files
+   of each tool that it found.
 6. If you used `fw-context init --scope global` or `--scope all`, remove
    the global files too: the section between the `fw-context` markers in
    `~/.claude/CLAUDE.md`, the files `fw-context.md` or `fw-context.mdc`
@@ -794,10 +801,9 @@ For each command, see
 ## AI assistant setup
 
 ```bash
-fw-context init                    # detect & configure current project (default)
-fw-context init --list-tools       # show what's supported and detected
+fw-context ai-tools enable claude-code  # select the AI tools that you use (one time for each machine)
+fw-context init                    # set up the current project (default)
 fw-context init --dry-run          # preview without writing
-fw-context init --tool claude-code # specific tool only
 fw-context init --scope global     # global install (all projects)
 fw-context init --scope all        # both global and project
 fw-context init --quick            # skip AI tool registration only
@@ -834,9 +840,12 @@ runs these steps, in order:
    and `.fw-context/local.toml`.
 8. Generate `compile_commands.json` when the project is buildable.
    `--skip-build` skips this step, and so does a project of several variants.
-9. Register the AI tools (skipped by `--quick`).
-10. Update `.gitignore`, and install the skills and the agents (the two
-    skipped by `--quick`).
+9. Set up the AI tools that you selected: register the MCP server, and
+   write the instructions (skipped by `--quick`). When the machine has no
+   selection, this step asks for the tools. See
+   [Select the AI tools](#select-the-ai-tools).
+10. Update `.gitignore`, and install the skills and the agents of the
+    selected AI tools (the skills and the agents are skipped by `--quick`).
 11. Set up the LLM services (the LLM step). The step has two parts: the
     services that you use, then the service of the LLM analysis and the
     service of the embeddings, in two different lists. In a project, each
@@ -863,20 +872,48 @@ When build-system detection fails, `fw-context init` asks for the missing
 value interactively (build system, board, FQBN, and so on). In a pipe, or
 with `--non-interactive`, the missing value goes to the checklist instead.
 
-**What `fw-context init` does:**
+### Select the AI tools
 
-By default, with `--scope project`, `fw-context init` writes the instructions
-only into the current project. It detects each AI tool on the system: a
-binary on `PATH`, or a global config directory. `fw-context init --list-tools`
-shows the result.
+fw-context does not detect the AI tools of the machine. An installed tool
+is not always a tool that you use, and `fw-context init` writes files for
+each tool that it sets up. Thus you select the tools:
 
-| Tool (`--tool`) | Detection | Instructions in the project |
-|------|-----------|--------|
-| **Claude Code** (`claude-code`) | `claude` on `PATH`, or `~/.claude` | Adds `<!-- fw-context -->` to `CLAUDE.md`. Installs the `code-explorer` and `general-purpose` agents. Installs the `fw-review` skill. |
-| **OpenCode** (`opencode`) | `~/.config/opencode` | Adds a marked section to `AGENTS.md`. Installs the skill. |
-| **Kilo Code** (`kilocode`) | `~/.config/kilo` or `~/.kilocode` | Reads the instructions of OpenCode (`AGENTS.md`). |
-| **Codex** (`codex`) | `~/.codex` | Writes `.codex/rules/fw-context.md`. |
-| **Cursor** (`cursor`) | `~/.cursor` or `~/.config/Cursor` | Writes `.cursor/rules/fw-context.mdc`. |
+```bash
+fw-context ai-tools list                      # each tool, its state, and the file that sets it
+fw-context ai-tools enable claude-code cursor # the tools of this machine (the global config)
+fw-context ai-tools disable cursor --project  # not in the project of the current directory
+```
+
+`fw-context init` asks for the tools when the machine has no selection, and
+saves the answer to the global config. Later runs show the selection and
+ask `Change? [y/N]`. A change goes to the global config, or only to the
+current project (`.fw-context/local.toml`).
+
+In a pipe, or with `--non-interactive`, `fw-context init` asks no question.
+Without a selection it then writes no file of an AI tool, and the checklist
+names the command `fw-context ai-tools enable <id>`. An AI agent that runs
+`fw-context init` has no terminal: select the tools first.
+
+The selection is the table `[ai_tools]` of the config, see
+[Configuration](configuration.md#ai_tools--ai-tools).
+
+**What `fw-context init` does for a selected tool:**
+
+By default, with `--scope project`, `fw-context init` writes the
+instructions, the skill and the agents only into the current project. It
+writes no file and no directory of a tool that is not selected.
+
+| Tool | ID | Files in the project |
+|------|----|----------------------|
+| **Claude Code** | `claude-code` | Adds `<!-- fw-context -->` to `CLAUDE.md`. Installs the `fw-review` skill in `.claude/skills`. Adds the fw-context block to the agents of `.claude/agents`. |
+| **OpenCode** | `opencode` | Adds a marked section to `AGENTS.md`. Installs the skill in `.opencode/skills`. Adds the block to the agents of `.opencode/agents`. |
+| **Kilo Code** | `kilocode` | Adds a marked section to `AGENTS.md`, the same file as OpenCode. Installs the skill in `.kilo/skills`. Adds the block to the agents of `.kilo/agents`. |
+| **Codex** | `codex` | Writes `.codex/rules/fw-context.md`. Installs the skill in `.agents/skills`, the directory that Codex reads. Adds the block to the agents of `.codex/agents`. |
+| **Cursor** | `cursor` | Writes `.cursor/rules/fw-context.mdc`. Installs the skill in `.cursor/skills`. Adds the block to the agents of `.cursor/agents`. |
+
+`fw-context init` does not remove the files of a tool that you disable, and
+does not update them. Remove them yourself when you do not use them. When
+such a file holds a fw-context section, `fw-context init` names the file.
 
 These directories are in the home directory on each platform, on Windows in
 `%USERPROFILE%`, for example `C:\Users\<user>\.claude`. `fw-context init`
@@ -884,7 +921,7 @@ registers the program `fw-context-mcp` that it finds in `~/.local/bin`
 (`uv tool`, `pipx`), in `~/.fw-context/.venv`, on `PATH`, or in the scripts
 directory of its own Python. On Windows it registers `fw-context-mcp.exe`.
 
-**Project agents:** `fw-context init` creates two subagent definitions in `.claude/agents/`:
+**Project agents:** when the agent directory of a selected tool is there (for example `.claude/agents/`), `fw-context init` creates two subagent definitions in it:
 - `code-explorer`: this subagent includes a `CRITICAL — C/C++ source access` block. This block enforces fw-context for all C/C++ code reading
 - `general-purpose`: this subagent has the same enforcement, for any general task that touches C/C++ source
 
@@ -897,20 +934,11 @@ For an existing agent file, `fw-context init` adds only the CRITICAL block.
 custom domain knowledge.
 
 **Project skill:** `fw-context init` installs the `fw-review` skill in
-the project's `.claude/skills/` directory, alongside the global copy.
-
-**If `fw-context init` detects no AI tool on the system**, and you give no
-`--tool`, it configures Claude Code:
-
-```
-No AI assistants detected — falling back to Claude Code configuration.
-```
-
-To configure a different tool, give `--tool <id>`.
+the skill directory of each selected tool in the project (the table above).
 
 **Global install**, with `--scope global` or `--scope all`, is also available.
-Global install injects instructions into `~/.claude/CLAUDE.md` and similar
-files, the same way as before.
+Global install writes the instructions, the skill and the agents of the
+selected tools into the home directory, for example `~/.claude/CLAUDE.md`.
 
 The command is **idempotent**. You can safely re-run the command after
 updates. Collision detection warns you before the command overwrites

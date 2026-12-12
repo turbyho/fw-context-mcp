@@ -124,11 +124,17 @@ def _print_checklist(
     index_exists: bool,
     build_skipped: bool = False,
     multi_variant: bool = False,
+    ai_tools_missing: bool = False,
 ) -> None:
     """Print the remaining-steps checklist, grouped by category.
 
     Categories: ``[system]`` (sudo packages), ``[model]`` (ollama pull),
-    ``[build]`` (compile DB), ``[index]`` (indexing).
+    ``[ai-tools]`` (the selection of the AI tools), ``[build]`` (compile
+    DB), ``[index]`` (indexing).
+
+    *ai_tools_missing* is True when the user selected no AI tool for the
+    machine: ``init`` then wrote no file of an AI tool, and the list names
+    the command that selects the tools.
     """
     print("\n── Checklist ──")
 
@@ -166,6 +172,16 @@ def _print_checklist(
         if r is not None and r.status == "missing":
             remaining.append(("[model]", r.fix_cmd or f"ollama pull <{label}>"))
             needs_init_rerun = True
+
+    if ai_tools_missing:
+        from ..config.tools import TOOLS
+
+        remaining.append((
+            "[ai-tools]",
+            f"fw-context ai-tools enable <id>  (IDs: {', '.join(TOOLS)})\n"
+            "No AI tool is selected: init wrote no file of an AI tool",
+        ))
+        needs_init_rerun = True
 
     if not build_ok:
         if multi_variant:

@@ -75,7 +75,7 @@ When no file sets `embed_model`, fw-context detects the model from the hardware:
 fw-context stops with an error when one of the three files has one of these problems:
 
 - fw-context cannot read the file, the file is not UTF-8, or the file is not valid TOML.
-- A section other than `[updates]` is not a table, for example `build = "x"`.
+- A section other than `[updates]` and `[ai_tools]` is not a table, for example `build = "x"`.
 - A value of the wrong type in a key that selects the data that fw-context reads or makes, or the place where data goes. For example `db_dir = 5`. These keys are:
   - `[project] id`
   - `[index]` `db_dir`, `compile_commands`, `config_header`, `vendor_paths`, `project_paths` and `transient_defines`
@@ -96,7 +96,7 @@ fw-context stops with an error when one of the three files has one of these prob
 
 The error names the file and the key, but not the value, because a value can be a secret. `fw-context status` gives exit code 1, and the MCP status tools give the status `config_error`. fw-context does not use the default value in place of these values: a default gives answers about other data, or sends the source code to a different place.
 
-A value of the wrong type in a different key gives a warning: for example a timeout, a limit or a switch (`timeout = "x"`, `enabled = "flase"`). In an LLM profile, these keys are `timeout`, `stream`, `num_ctx`, `keep_alive`, `auto_pull`, `max_concurrent` and `context`. A section `[updates]` that is not a table gives a warning too. fw-context then uses the value of a lower file, or the default of the key, and the tools work. A `[[call_graph.sdk]]` table that is not a rule, and the removed key `[call_graph] dispatch_bridges`, give a warning too: fw-context leaves them out (see [`[call_graph]`](#call_graph--the-sdk-model)). Each command writes the warning to the log one time (a CLI command to stderr), `fw-context doctor` shows it, and the MCP status tools give it in the list `config_warnings`.
+A value of the wrong type in a different key gives a warning: for example a timeout, a limit or a switch (`timeout = "x"`, `enabled = "flase"`). In an LLM profile, these keys are `timeout`, `stream`, `num_ctx`, `keep_alive`, `auto_pull`, `max_concurrent` and `context`. A section `[updates]` or `[ai_tools]` that is not a table gives a warning too, and so does a value of `[ai_tools]` that fw-context cannot use (see [`[ai_tools]`](#ai_tools--ai-tools)). fw-context then uses the value of a lower file, or the default of the key, and the tools work. A `[[call_graph.sdk]]` table that is not a rule, and the removed key `[call_graph] dispatch_bridges`, give a warning too: fw-context leaves them out (see [`[call_graph]`](#call_graph--the-sdk-model)). Each command writes the warning to the log one time (a CLI command to stderr), `fw-context doctor` shows it, and the MCP status tools give it in the list `config_warnings`.
 
 An older form of a value still works: a string that holds a number (`num_ctx = "4096"`), and `"yes"`, `"no"`, `"on"`, `"off"`, `"1"` and `"0"` for a switch. A key of a `[[build.variants]]` table goes to the build as it is, thus it must have the TOML type.
 
@@ -661,6 +661,33 @@ token = "<your-token>"
 ```
 
 For setup, deployment, and management instructions, see **[Cache Server →](cache-server.md)**.
+
+### `[ai_tools]` — AI tools
+
+The table selects the AI tools that `fw-context init` sets up: the MCP registration, the instruction files, the skill and the agents. fw-context does not detect the tools of the machine. A tool that the table does not enable gets no file and no directory.
+
+| Key | Default | Scope | Description |
+|-----|---------|-------|-------------|
+| `claude-code`, `opencode`, `kilocode`, `codex`, `cursor` | not set | global, local | `true` selects the tool, `false` does not. In the global config, the key applies to each project. In `local.toml`, it applies to that project only, and has priority. |
+
+```toml
+# ~/.fw-context/config.toml: the tools that you use on this machine
+[ai_tools]
+claude-code = true
+cursor = true
+```
+
+```toml
+# <project>/.fw-context/local.toml: no Cursor files in this project
+[ai_tools]
+cursor = false
+```
+
+`fw-context ai-tools enable <id>` and `fw-context ai-tools disable <id>` write the table, with `--project` into `local.toml`. `fw-context init` asks for the tools when the global config has no table. A table without an enabled tool is a selection too: you use no AI tool, and `fw-context init` does not ask again. See [`fw-context ai-tools`](tools.md#fw-context-ai-tools).
+
+The table has no effect in `config.toml` of a project. That file is in the repository of the team, and a tool that it enables would get its files and its global MCP registration on the machine of each person. fw-context gives a warning for the table there. It also gives a warning for a key that is not a tool ID, and for a value that is not `true` or `false`, and does not use that value. `fw-context doctor --fix --only config` removes each one.
+
+The MCP registration of a tool is global on the machine. `false` in `local.toml` stops only the files of that project.
 
 ### `[updates]` — Release check
 

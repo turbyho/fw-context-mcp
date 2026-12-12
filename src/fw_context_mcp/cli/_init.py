@@ -1,19 +1,25 @@
-"""``fw-context init`` — register fw-context with AI coding assistants.
+"""``fw-context init`` — set up a project, and the AI tools that the user selected.
 
-This command discovers installed AI tools (Claude Code, Codex, Cursor,
-OpenCode, etc.) and injects fw-context usage instructions plus MCP server
-registration into their configuration files.
+For each selected AI tool (Claude Code, Codex, Cursor, OpenCode, Kilo
+Code), the command does these steps:
 
-Injection has two parts:
 1. **MCP registration** — registers the ``fw-context-mcp`` MCP server so
    the assistant can invoke fw-context tools at runtime.
-2. **Instruction injection** — writes a CRITICAL block into each agent
-   file (CLAUDE.md, AGENTS.md, .cursorrules, etc.) telling the assistant
-   to use fw-context tools instead of raw file reads for C/C++ code.
+2. **Instruction injection** — writes the fw-context instructions into the
+   instruction file of the tool (``CLAUDE.md``, ``AGENTS.md``, a rules
+   file), telling the assistant to use fw-context tools instead of raw
+   file reads for C/C++ code.
+3. **Skills and agents** — copies the review skill, and adds the fw-context
+   block to the agent files of the tool.
 
 WHY: Manual configuration is error-prone and tool-specific.  This command
-automates it across 7+ AI assistants and 3 scopes (global, project, all),
-respecting each tool's config format and inheritance model.
+automates it for each tool of the registry (``config.tools.TOOLS``) and
+3 scopes (global, project, all), respecting each tool's config format.
+
+WHY only the selected tools: the selection comes from the config table
+``[ai_tools]`` (``config._ai_tools``), and no step here finds a tool on
+the machine.  A tool that the user does not use gets no file and no
+directory, in the project and in the home directory.
 """
 
 from __future__ import annotations
@@ -51,11 +57,12 @@ def _write_build_key(project_root: Path, key: str, value: str) -> None:
 
 
 def _install_skills(
+    tools: list[str],
     dry_run: bool = False,
     project_root: Path | None = None,
     scope: str = "project",
 ) -> bool:
-    """Copy fw-context review skills to AI tool skills directories.
+    """Copy the fw-context review skill to the skill directories of the AI tools *tools*.
 
     Installs the fw-review skill globally (when scope is
     ``"global"`` or ``"all"``) and at the project level (when scope is
@@ -70,48 +77,31 @@ def _install_skills(
     firmware code using fw-context tools.  Installing it automatically
     saves the user from copying skill files manually across multiple
     tools and projects.
+
+    WHY *tools* and not the full registry: the function creates each
+    target directory.  Before, it wrote the skill for each tool of the
+    registry, thus ``init`` for one tool made the directories of each other
+    tool in the project (``.cursor/``, ``.codex/``, ``.kilo/``).
     """
-    from ..config.tools import (
-        CROSS_TOOL_SKILL_DIRS_GLOBAL,
-        CROSS_TOOL_SKILL_DIRS_PROJECT,
-        TOOLS,
-    )
+    from ..config.tools import TOOLS
+
     pkg_dir = Path(__file__).resolve().parent.parent  # src/fw_context_mcp/
     skill_dir = pkg_dir / "data" / "skills" / "fw-review"
 
     if not (skill_dir / "SKILL.md").exists():
         return False
 
-    targets: list[Path] = []
-    processed: set[Path] = set()
-
-    # Global targets — from tool definitions and cross-tool standard dirs
-    if scope in ("global", "all"):
-        for tool in TOOLS.values():
+    # A dict keeps the order and gives each directory one time: two tools
+    # can read one directory.
+    targets: dict[Path, None] = {}
+    for tool_id in tools:
+        tool = TOOLS[tool_id]
+        if scope in ("global", "all"):
             for dir_template in tool.skill_dirs_global:
-                resolved = Path(os.path.expanduser(dir_template)) / "fw-review"
-                if resolved not in processed:
-                    targets.append(resolved)
-                    processed.add(resolved)
-        for dir_template in CROSS_TOOL_SKILL_DIRS_GLOBAL:
-            resolved = Path(os.path.expanduser(dir_template)) / "fw-review"
-            if resolved not in processed:
-                targets.append(resolved)
-                processed.add(resolved)
-
-    # Project-level targets — from tool definitions and cross-tool standard dirs
-    if project_root is not None and scope in ("project", "all"):
-        for tool in TOOLS.values():
+                targets[Path(os.path.expanduser(dir_template)) / "fw-review"] = None
+        if project_root is not None and scope in ("project", "all"):
             for dir_template in tool.skill_dirs_project:
-                resolved = Path(dir_template.replace("{project}", str(project_root))) / "fw-review"
-                if resolved not in processed:
-                    targets.append(resolved)
-                    processed.add(resolved)
-        for dir_template in CROSS_TOOL_SKILL_DIRS_PROJECT:
-            resolved = Path(dir_template.replace("{project}", str(project_root))) / "fw-review"
-            if resolved not in processed:
-                targets.append(resolved)
-                processed.add(resolved)
+                targets[Path(dir_template.replace("{project}", str(project_root))) / "fw-review"] = None
 
     installed = False
     for target in targets:
@@ -141,68 +131,42 @@ def _install_skills(
     return installed
 
 
-def _detect_project_ai_tools(project_root: Path) -> list[str]:  # noqa: ARG001 — kept for API compat
-    """Return AI tool IDs detected as installed on the system.
-
-    Uses ``AiTool.is_detected()`` — checks for CLI binaries in PATH
-    and global config directories (``~/.claude``, ``~/.codex``, etc.).
-
-    WHY: Detection is the first step of ``fw-context init``.  The
-    tool must know which assistants are present before it can inject
-    instructions into their configuration files.
-    """
-    from ..config.tools import TOOLS
-
-    return [tid for tid, t in TOOLS.items() if t.is_detected()]
-
-
 def _build_agent_targets(
-    scope: str, project_root: Path | None
+    tools: list[str], scope: str, project_root: Path | None
 ) -> list[tuple[Path, str, list[str], bool]]:
-    """Build the list of (directory, tool_id, file_patterns, strip_name) tuples.
-
-    Iterates ``TOOLS`` for each tool's agent directories and
-    ``CROSS_TOOL_AGENT_DIRS_*`` for directories shared across tools.
+    """Build the list of (directory, tool_id, file_patterns, strip_name) tuples for the AI tools *tools*.
 
     WHY: Agent directories differ per tool and per scope.  This
     function normalizes all of them into a flat list so downstream
     injection code does not need to know about individual tool
     layouts.
+
+    A directory that is not there is a target only with the scope
+    ``"all"``: with an other scope, ``init`` does not make the agent
+    directory of a tool.
     """
-    from ..config.tools import CROSS_TOOL_AGENT_DIRS_GLOBAL, CROSS_TOOL_AGENT_DIRS_PROJECT, TOOLS
+    from ..config.tools import TOOLS
 
     targets: list[tuple[Path, str, list[str], bool]] = []
     processed_dirs: set[Path] = set()
 
+    def add(tool_id: str, resolved: Path) -> None:
+        if resolved in processed_dirs:
+            return
+        if resolved.exists() or scope == "all":
+            tool = TOOLS[tool_id]
+            targets.append((resolved, tool_id, tool.agent_file_patterns, tool.agent_strip_name))
+            processed_dirs.add(resolved)
+
     if scope in ("global", "all"):
-        for tool_id, tool in TOOLS.items():
-            for dir_template in tool.agent_dirs_global:
-                resolved = Path(os.path.expanduser(dir_template))
-                if resolved in processed_dirs:
-                    continue
-                if resolved.exists() or scope == "all":
-                    targets.append((resolved, tool_id, tool.agent_file_patterns, tool.agent_strip_name))
-                    processed_dirs.add(resolved)
-        for dir_template in CROSS_TOOL_AGENT_DIRS_GLOBAL:
-            resolved = Path(os.path.expanduser(dir_template))
-            if resolved not in processed_dirs:
-                targets.append((resolved, "_cross", ["*.md"], True))
-                processed_dirs.add(resolved)
+        for tool_id in tools:
+            for dir_template in TOOLS[tool_id].agent_dirs_global:
+                add(tool_id, Path(os.path.expanduser(dir_template)))
 
     if project_root is not None and scope in ("project", "all"):
-        for tool_id, tool in TOOLS.items():
-            for dir_template in tool.agent_dirs_project:
-                resolved = Path(dir_template.replace("{project}", str(project_root)))
-                if resolved in processed_dirs:
-                    continue
-                if resolved.exists() or scope == "all":
-                    targets.append((resolved, tool_id, tool.agent_file_patterns, tool.agent_strip_name))
-                    processed_dirs.add(resolved)
-        for dir_template in CROSS_TOOL_AGENT_DIRS_PROJECT:
-            resolved = Path(dir_template.replace("{project}", str(project_root)))
-            if resolved not in processed_dirs:
-                targets.append((resolved, "_cross", ["*.md"], True))
-                processed_dirs.add(resolved)
+        for tool_id in tools:
+            for dir_template in TOOLS[tool_id].agent_dirs_project:
+                add(tool_id, Path(dir_template.replace("{project}", str(project_root))))
 
     return targets
 
@@ -406,14 +370,18 @@ def _install_template_agents(
     return installed
 
 
-def _install_agents(dry_run: bool = False, project_root: Path | None = None, scope: str = "project") -> bool:
-    """Inject fw-context CRITICAL block into ALL agent files across ALL AI tools.
+def _install_agents(
+    tools: list[str],
+    dry_run: bool = False,
+    project_root: Path | None = None,
+    scope: str = "project",
+) -> bool:
+    """Inject the fw-context CRITICAL block into each agent file of the AI tools *tools*.
 
-    Scans agent directories for every registered tool (and cross-tool
-    ``.agents/`` standard directories), injecting ``AGENT_CRITICAL_BLOCK``
-    into each existing agent file.  Also installs template agents from
-    ``data/agents/`` into compatible directories where the template does
-    not yet exist.
+    Scans the agent directories of each tool of *tools*, injecting
+    ``AGENT_CRITICAL_BLOCK`` into each existing agent file.  Also installs
+    template agents from ``data/agents/`` into compatible directories where
+    the template does not yet exist.
 
     Agent directories and file patterns are driven by the ``TOOLS``
     registry — no tool paths are hardcoded here.
@@ -429,7 +397,7 @@ def _install_agents(dry_run: bool = False, project_root: Path | None = None, sco
     agents_src = pkg_dir / "data" / "agents"
     templates = sorted(agents_src.glob("*.md")) if agents_src.is_dir() else []
 
-    targets = _build_agent_targets(scope, project_root)
+    targets = _build_agent_targets(tools, scope, project_root)
 
     installed = False
     for agents_dir, _tool_id, patterns, strip_name in targets:
@@ -449,105 +417,54 @@ def _install_agents(dry_run: bool = False, project_root: Path | None = None, sco
     return installed
 
 
-def _select_init_tools(args: argparse.Namespace, project_root: Path) -> list[str] | None:
-    """Select which AI tools to act on.
+def _report_unselected_files(selected: list[str], scope: str, project_root: Path) -> None:
+    """Name each instruction file with a fw-context section that belongs only to a tool outside *selected*.
 
-    Returns a list of tool IDs, or None if a fatal error occurred (caller returns 1).
-
-    WHY: The user can pass ``--tool claude-code`` to target one tool,
-    a comma-separated list for multiple, or omit it to auto-detect all
-    installed tools.  Detection uses project-level and system-wide
-    heuristics because some tools only install config globally while
-    others create project-local files.
+    WHY: ``init`` does not update and does not delete the files of a tool
+    that the user did not select (decision of the user, 2026-12-12): such a
+    file can be in the repository, for a different person.  Its fw-context
+    section then stays at the text of an earlier release, and the user must
+    learn that.  A file that a selected tool also reads (``AGENTS.md``) gets
+    the update, and is not named.
     """
-    from ..config.tools import TOOLS
+    from ..config.tools import TOOLS, check_target
 
-    selected: list[str] = []
-    if args.tool:
-        selected = [t.strip() for t in args.tool.split(",")]
-        for tid in selected:
-            if tid not in TOOLS:
-                print(f"[error] Unknown tool: {tid}", file=sys.stderr)
-                print(f"        Supported: {', '.join(TOOLS.keys())}", file=sys.stderr)
-                return None
-    else:
-        project_tools = _detect_project_ai_tools(project_root)
-        system_wide = [tid for tid, t in TOOLS.items() if t.is_detected()]
-        if args.scope == "project":
-            seen: set[str] = set(project_tools)
-            selected = list(project_tools)
-            for tid in system_wide:
-                if tid not in seen:
-                    seen.add(tid)
-                    selected.append(tid)
-        elif args.scope == "global":
-            selected = system_wide
-        else:
-            seen = set()
-            selected = []
-            for tid in system_wide + project_tools:
-                if tid not in seen:
-                    seen.add(tid)
-                    selected.append(tid)
+    def paths_of(tool_id: str) -> dict[Path, None]:
+        found: dict[Path, None] = {}
+        for target in TOOLS[tool_id].targets:
+            if scope == "all" or target.scope == scope:
+                found[target.resolve(project_root if target.scope == "project" else None)] = None
+        return found
 
-    if not selected:
-        print("No AI assistants detected — falling back to Claude Code configuration.")
-        selected = ["claude-code"]
-
-    return selected
-
-
-def _handle_inheritance(
-    tool: AiTool,
-    tool_id: str,
-    *,
-    force: bool,
-    selected: list[str],
-) -> tuple[bool, bool, list[str]]:
-    """Resolve tool inheritance — whether to skip, force, or proceed normally.
-
-    Returns ``(should_return, ok, warnings)``.  When *should_return* is
-    ``True`` the caller must return ``(ok, warnings)`` immediately.
-    Otherwise *ok* is the initial ok flag to carry forward.
-
-    WHY: Some AI tools inherit configuration from a parent tool
-    (e.g. kilocode inherits from claude-code).  When the parent already
-    has fw-context instructions and is detected, injecting into the child
-    is redundant and risks duplication.  The ``--force`` flag overrides
-    this safety check.
-    """
-    from ..config.tools import TOOLS
-
-    if not tool.inherits_from:
-        return False, False, []
-
-    parent = TOOLS.get(tool.inherits_from)
-    parent_name = parent.name if parent else tool.inherits_from
-    parent_ok = parent and parent.is_detected()
-
-    if parent_ok and tool_id in selected and tool.inherits_from in selected:
-        print(f"  [info] Inherits from {parent_name} — already handled above, skipping")
-        return True, True, []
-
-    if parent_ok:
-        print(f"  [info] Inherits from {parent_name} which has fw-context instructions")
-        if not force:
-            print("  [skip] Nothing to do. Use --force to inject anyway.")
-            return True, True, []
-        print("  [force] Injecting despite inheritance...")
-        return False, True, []
-
-    print(f"  [warn] Inherits from {parent_name} but parent NOT DETECTED")
-    print("  [info] Injecting instructions anyway...")
-    return False, False, []
+    updated: set[Path] = set()
+    for tool_id in selected:
+        updated.update(paths_of(tool_id))
+    for tool_id, tool in TOOLS.items():
+        if tool_id in selected:
+            continue
+        for target in tool.targets:
+            if scope != "all" and target.scope != scope:
+                continue
+            collision = check_target(target, project_root if target.scope == "project" else None)
+            if collision.path in updated or not collision.has_marked_section:
+                continue
+            updated.add(collision.path)  # one line for a file of two such tools
+            print(f"  [info] {collision.path}: the fw-context section is not updated, "
+                  f"{tool.name} is not a selected AI tool ('fw-context ai-tools enable {tool_id}')")
 
 
 def _inject_instructions(
     tool: AiTool,
     args: argparse.Namespace,
     project_root: Path,
+    written: set[Path],
 ) -> tuple[bool, list[str]]:
     """Write rendered instructions into every configured target file.
+
+    *written* holds each target file that this run of ``init`` examined
+    for an earlier tool.  Such a file is not examined again: Kilo Code and
+    OpenCode read the same ``AGENTS.md``, and the file gets one section
+    and one line of output.
 
     Handles collision detection (skillshare-managed, unmarked content),
     dry-run preview, and both ``marked_section`` and ``separate_file``
@@ -578,6 +495,11 @@ def _inject_instructions(
 
         collision = check_target(target, project_root if target.scope == "project" else None)
         resolved = collision.path
+        if resolved in written:
+            print(f"  [info] {resolved}: also the instruction file of an AI tool above, written one time")
+            ok = True
+            continue
+        written.add(resolved)
         instructions = target.render_instructions()
 
         if collision.is_skillshare_managed and not args.force:
@@ -617,32 +539,32 @@ def _inject_instructions(
     return ok, warnings
 
 
+def _ai_tools_not_selected(project_root: Path) -> bool:
+    """Tell if no config file selects the AI tools (``Selection.made``): the user must still select them."""
+    from ..config._ai_tools import read_selection
+
+    return not read_selection(project_root).made
+
+
 def _init_one_tool(
     tool_id: str,
     args: argparse.Namespace,
     project_root: Path,
     mcp_bin: str | None,
-    selected: list[str],
+    written: set[Path],
 ) -> tuple[bool, list[str]]:
     """Initialize a single AI tool: MCP registration + instruction injection.
 
-    Returns (ok, warnings).  ok=True if at least one action succeeded;
-    an inherited tool that requires no action is also considered ok.
+    *written* is the set of the target files of this run, see
+    ``_inject_instructions``.
+
+    Returns (ok, warnings).  ok=True if at least one action succeeded.
     """
     from ..config.tools import TOOLS
     from ._mcp import _register_mcp
 
     tool = TOOLS[tool_id]
     print(f"\n── {tool.name} ({tool_id}) ──")
-    warnings: list[str] = []
-
-    # ── Inheritance ──
-    should_return, ok, inh_warnings = _handle_inheritance(
-        tool, tool_id, force=args.force, selected=selected,
-    )
-    warnings.extend(inh_warnings)
-    if should_return:
-        return ok, warnings
 
     # ── MCP registration ──
     if not args.instructions_only and mcp_bin and (tool.mcp_registration or tool.mcp_config_file):
@@ -652,11 +574,7 @@ def _init_one_tool(
             _register_mcp(tool, mcp_bin)
 
     # ── Instruction injection ──
-    inj_ok, inj_warnings = _inject_instructions(tool, args, project_root)
-    ok = ok or inj_ok
-    warnings.extend(inj_warnings)
-
-    return ok, warnings
+    return _inject_instructions(tool, args, project_root, written)
 
 
 def _implicit_variant_names(project_root: Path, build_system: str | None, proj_cfg) -> list[str]:
@@ -757,12 +675,14 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     One command that checks and auto-fixes dependencies, detects (or asks
     for) the build system, generates ``compile_commands.json`` when
-    feasible, registers AI tools, and prints the remaining-steps checklist.
+    feasible, sets up the selected AI tools, and prints the remaining-steps
+    checklist.
 
-    Per-tool injection with inheritance awareness, collision detection,
-    dry-run preview, and ``--list-tools`` discovery.  Idempotent — safe to
-    re-run; configured sections are shown with a ``Change? [y/N]`` prompt
-    (default N) and already-built artifacts are reused.
+    The AI tools come from the config table ``[ai_tools]``: the command
+    asks for them one time for each machine, and it detects none.  Per-tool
+    injection with collision detection and a dry-run preview.  Idempotent —
+    safe to re-run; configured sections are shown with a ``Change? [y/N]``
+    prompt (default N) and already-built artifacts are reused.
 
     ``--quick`` (and the ``quickstart`` alias) skips only AI-tool
     registration — project ID, config, deps, build, and checklist still run.
@@ -770,7 +690,6 @@ def cmd_init(args: argparse.Namespace) -> int:
     from ..config import load as load_project_config
     from ..config.settings import _write_project_id
     from ..config.settings import generate_project_id as _gen_pid
-    from ..config.tools import TOOLS
     from ..utils import resolve_project_root
     from ._mcp import _resolve_mcp_bin
 
@@ -778,13 +697,6 @@ def cmd_init(args: argparse.Namespace) -> int:
     non_interactive = getattr(args, "non_interactive", False) or not sys.stdin.isatty()
     skip_doctor = getattr(args, "skip_doctor", False)
     skip_build = getattr(args, "skip_build", False)
-
-    if getattr(args, "list_tools", False) and not quick:
-        print("Supported AI assistants:\n")
-        for tool in TOOLS.values():
-            print(f"  {tool.status()}")
-        print("\nRun 'fw-context init --tool <id>' to set up a specific tool.")
-        return 0
 
     mcp_bin = _resolve_mcp_bin()
     project_root = resolve_project_root(args.project)
@@ -936,27 +848,30 @@ def cmd_init(args: argparse.Namespace) -> int:
     ok = False
     all_warnings: list[str] = []
     tools_registered: list[str] = []
+    selected: list[str] = []
     if not quick:
-        selected = _select_init_tools(args, project_root)
-        if selected is None:
-            return 1
+        from ._init_interactive import resolve_ai_tools
+
+        selected = resolve_ai_tools(project_root, non_interactive=non_interactive, dry_run=args.dry_run)
+        written: set[Path] = set()
         for tool_id in selected:
-            tool_ok, w = _init_one_tool(tool_id, args, project_root, mcp_bin, selected)
+            tool_ok, w = _init_one_tool(tool_id, args, project_root, mcp_bin, written)
             if tool_ok:
                 tools_registered.append(tool_id)
             ok = ok or tool_ok
             all_warnings.extend(w)
+        _report_unselected_files(selected, args.scope, project_root)
 
     # ── 8. gitignore + skills + agents (gitignore NOT ok-gated) ──
     # The gitignore step runs in a dry run as well, with fix=False.  It can
     # REMOVE a line — a blanket `.fw-context/` that hides config.toml — and
     # a dry run must show that before the run that does it.
     _ensure_gitignore(project_root, fix=not args.dry_run, build_system=build_system)
-    if not args.dry_run:
-        if not quick:
-            scope = getattr(args, "scope", "project")
-            _install_skills(dry_run=False, project_root=project_root, scope=scope)
-            _install_agents(dry_run=False, project_root=project_root, scope=scope)
+    if not quick and selected:
+        # In a dry run too: the two steps make directories and files, and
+        # the dry run must show each one.
+        _install_skills(selected, dry_run=args.dry_run, project_root=project_root, scope=args.scope)
+        _install_agents(selected, dry_run=args.dry_run, project_root=project_root, scope=args.scope)
 
     # ── 9. LLM config (interactive; no-op in non-interactive mode) ──
     if not args.dry_run:
@@ -999,6 +914,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             index_exists=_index_exists(_proj_cfg),
             build_skipped=skip_build,
             multi_variant=bool(_proj_cfg.build.variants),
+            ai_tools_missing=not quick and _ai_tools_not_selected(project_root),
         )
 
     # ── Return logic ──

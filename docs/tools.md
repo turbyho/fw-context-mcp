@@ -447,16 +447,14 @@ fw-context db cleanup --project /path  # clean up for specific project
 ### `fw-context init`
 
 Provision a project in one command: audit and fix dependencies, generate
-`compile_commands.json` when possible, register AI assistants, and print
-a checklist of the remaining manual steps.
+`compile_commands.json` when possible, set up the AI tools that you
+selected, and print a checklist of the remaining manual steps.
 
 ```bash
-fw-context init                         # full provisioning (all detected assistants)
+fw-context init                         # full provisioning (the selected AI tools)
 fw-context init --quick                 # skip AI tool registration only
-fw-context init --tool claude-code      # specific tool only
 fw-context init --dry-run               # preview without writing
 fw-context init --force                 # overwrite collisions
-fw-context init --list-tools            # show supported tools
 fw-context init --skip-doctor           # skip the dependency audit
 fw-context init --skip-build            # skip compile_commands.json generation
 fw-context init --non-interactive       # disable prompts (CI/pipe)
@@ -469,10 +467,9 @@ fw-context init --instructions-only     # write the instructions, skip MCP regis
 `--scope {all,global,project}` selects the instruction files, the skills
 and the agents that `fw-context init` writes. The default is `project`:
 only the files of the current project. `global` writes only the files in
-your home directory, and `all` writes the two. Without `--tool`, the scope
-also selects the AI tools: `global` takes the tools that fw-context
-detects on the machine, `project` and `all` also take the tools that the
-project uses.
+your home directory, and `all` writes the two. The scope does not select
+the AI tools: each scope uses the selection of the config, see
+[`fw-context ai-tools`](#fw-context-ai-tools).
 
 `--instructions-only` writes the instructions, and does not register the
 MCP server.
@@ -502,9 +499,11 @@ MCP server.
 7. **Build** — generate `compile_commands.json` when the project is
    buildable. A project of several variants builds with
    `fw-context index --build`.
-8. **AI tools** — register the MCP server and inject the instructions.
+8. **AI tools** — for each selected AI tool, register the MCP server and
+   inject the instructions. Without a selection, ask for the tools and
+   save the answer to the global config. fw-context detects no tool.
 9. **Project files** — add the `.gitignore` entries, and install the
-   skills and the agents.
+   skills and the agents of the selected AI tools.
 10. **LLM** — configure the LLM backend (see the LLM step below).
 11. **Embedding model** — detect the embedding model, and save it one time.
 12. **Checklist** — print the remaining manual steps, grouped by category.
@@ -517,8 +516,19 @@ written to `.fw-context/config.toml`. In a pipe, or with
 
 The command is idempotent. A second run asks `Change? [y/N]` for each
 value of the build that the project config sets (the build system and its
-parameters), and for an LLM backend that a project file sets. Press Enter
-to keep the current value.
+parameters), for the selection of the AI tools, and for an LLM backend
+that a project file sets. Press Enter to keep the current value.
+
+**The AI tools step.** The step shows the selected tools, and the config
+file that selects each one. When the machine has no selection, it prints
+the tools of the table below, and you give their numbers or IDs. `none`
+tells that you use no AI tool. An empty answer selects nothing: the step
+then writes no file of an AI tool, and the next run asks again. After
+`Change? [y/N]`, the new selection goes to the global config (each
+project), or to `.fw-context/local.toml` (this project only). In a pipe,
+or with `--non-interactive`, the step asks no question: without a
+selection, it writes no file, and the checklist names
+`fw-context ai-tools enable <id>`.
 
 **The LLM step.** The step tells where the LLM backend comes from. When a
 project file sets it, the step asks `Change? [y/N]` first. Then it has two
@@ -570,15 +580,54 @@ runs the dependency audit, the build, and the checklist.
 | Cursor | `cursor` | `~/.cursor/mcp.json` | `.cursor/rules/fw-context.mdc` | `~/.cursor/rules/fw-context.mdc` |
 
 The MCP registration is global for each tool, and does not change with
-`--scope`. Kilo Code inherits from OpenCode: when fw-context detects
-OpenCode, it skips Kilo Code. Only `--tool kilocode --force` sets up Kilo
-Code then.
+`--scope`. A tool that one project disables (`[ai_tools]` in its
+`local.toml`) thus keeps its registration: only the files of that project
+are not written. Kilo Code and OpenCode read the same `AGENTS.md` of a
+project. When the two are selected, the file gets one fw-context section.
+
+The skill `fw-review` goes to the skill directory of each selected tool:
+`.claude/skills`, `.opencode/skills`, `.kilo/skills`, `.cursor/skills`, and
+for Codex `.agents/skills` (Codex does not read `.codex/skills`). With
+`--scope global`, the directories are the same ones in the home directory,
+for OpenCode `~/.config/opencode/skills`.
+
+`fw-context init` writes no file and no directory of a tool that is not
+selected. It does not remove and does not update the files that are there
+for such a tool. When such an instruction file holds a fw-context section,
+the command names the file.
 
 A separate instruction file that fw-context owns (`.codex`, `.cursor`)
 carries section markers. A later run updates the text between the markers
 in place. A file that a version before 0.29.2 wrote has no markers, and
 `fw-context init` skips it. Run `fw-context init --force` once to replace
 such a file.
+
+### `fw-context ai-tools`
+
+Select the AI tools that `fw-context init` sets up. fw-context does not
+detect them: an installed tool is not always a tool that you use.
+
+```bash
+fw-context ai-tools list                       # each tool, its state, the file that sets it
+fw-context ai-tools enable claude-code cursor  # for this machine (the global config)
+fw-context ai-tools disable cursor             # for this machine
+fw-context ai-tools disable cursor --project   # only for the project of the current directory
+fw-context ai-tools enable codex --project /path/to/project
+```
+
+The IDs are `claude-code`, `opencode`, `kilocode`, `codex` and `cursor`.
+Without `--project`, `enable` and `disable` write the table `[ai_tools]` of
+the global config. With `--project`, they write the table of
+`.fw-context/local.toml` of that project, and the state applies only
+there. The project must be one that `fw-context init` set up. Put
+`--project` after the IDs when you give it no directory.
+
+The commands write the config only. Run `fw-context init` in a project to
+write the files of the selected tools. `disable` removes no file.
+
+`list` shows the states that apply in the project of the current
+directory, or with `--project DIR` in that project. See
+[`[ai_tools]`](configuration.md#ai_tools--ai-tools).
 
 ### `fw-context quickstart`
 

@@ -944,7 +944,7 @@ mcp = FastMCP(
         "    repair. Do NOT reindex after each answer.\n"
         '  • status="not_initialized" — project not set up. ASK the operator:\n'
         '    "Initialize fw-context? Runs `fw-context init` — creates project ID,\n'
-        "    config files (.fw-context/config.toml), and registers with AI tools.\"\n"
+        "    config files (.fw-context/config.toml), and sets up the selected AI tools.\"\n"
         "    Do NOT run without operator confirmation. On approval → run\n"
         "    `fw-context init` via bash, then call get_project_status() again\n"
         "    (returns no_index). init and index are SEPARATE steps — after init,\n"

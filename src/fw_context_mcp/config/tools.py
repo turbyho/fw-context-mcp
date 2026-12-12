@@ -1,22 +1,25 @@
-"""AI tool registry — detection, inheritance, instruction injection targets.
+"""AI tool registry — MCP registration, instruction targets, skill and agent directories.
 
 Each supported AI assistant is registered with:
-- How to detect it (binaries, config dirs)
-- Whether it inherits from another tool (e.g. KiloCode shares Claude Code config)
-- Where to inject fw-context instructions (target files, methods)
+- How to register the MCP server (a CLI command or a config file)
+- Where to write the fw-context instructions (target files, methods)
+- Where the tool reads its skills and its agents
 - Collision detection (marked sections, skillshare, unmarked duplicates)
 
 WHY the registry is a declarative dataclass tree instead of imperative
-"detect and inject" code: new AI tools appear frequently (weekly).
-Adding support is a five-line ``AiTool`` entry with no new logic.
-The registry pattern also supports ``fw-context init --list-tools``
-output without installing anything.
+code: new AI tools appear frequently.  Adding support is a short
+``AiTool`` entry with no new logic.
 
-WHY inheritance (``inherits_from``) exists: some tools read another
-tool's config files.  Kilo Code reads OpenCode's AGENTS.md and MCP
-config.  Without inheritance tracking, ``fw-context init`` would
-inject instructions into both, causing duplicate sections.  Inheritance
-prevents double injection while still listing both tools as "detected."
+WHY the registry holds no detection: fw-context does not find the tools
+of a machine.  The user selects them (``config._ai_tools``), because an
+installed tool is not a tool that the user uses.  Before, a config
+directory of a tool in the home directory selected the tool, and
+``fw-context init`` wrote the files of each such tool into the project.
+
+WHY no tool inherits from an other tool: Kilo Code and OpenCode read the
+same ``AGENTS.md`` of a project.  ``fw-context init`` writes each target
+file one time for each run, thus two selected tools with one file get one
+section.
 
 WHY collision detection exists: when a project already has fw-context
 instructions (from a previous ``fw-context init`` or manual copy),
@@ -30,7 +33,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -770,15 +772,14 @@ class InstructionTarget:
 class AiTool:
     """A supported AI assistant that can receive fw-context instructions.
 
+    The registry tells where a tool reads its files.  It does not tell if
+    the tool is on the machine: the user selects the tools
+    (``config._ai_tools``).
+
     Attributes:
-        id: Short machine-friendly name (``"claude-code"``).
+        id: Short machine-friendly name (``"claude-code"``).  It is also
+            the key of the tool in the config table ``[ai_tools]``.
         name: Human-readable display name (``"Claude Code"``).
-        detection_binaries: CLI binary names to check in PATH.
-        detection_dirs: Config directories (supports ``~``) that indicate the
-                        tool is installed.
-        inherits_from: ID of another tool whose instruction files this tool
-                       reads.  When set, no separate injection is needed —
-                       the parent tool's instructions cover this one.
         mcp_registration: CLI command for MCP registration (e.g. ``claude mcp add``).
                          ``{bin}`` is replaced with the fw-context-mcp binary path.
                          Mutually exclusive with ``mcp_config_file``.
@@ -791,9 +792,6 @@ class AiTool:
     """
     id: str
     name: str
-    detection_binaries: list[str] = field(default_factory=list)
-    detection_dirs: list[str] = field(default_factory=list)
-    inherits_from: str | None = None
     mcp_registration: str | None = None
     mcp_config_file: str | None = None
     mcp_config_key: str | None = None
@@ -811,38 +809,6 @@ class AiTool:
     skill_dirs_project: list[str] = field(default_factory=list)
     """Project skill directories for this tool. Supports ``{project}`` substitution."""
 
-    def is_detected(self) -> bool:
-        """Return True if the tool appears to be installed."""
-        for binary in self.detection_binaries:
-            if shutil.which(binary):
-                return True
-        for d in self.detection_dirs:
-            if Path(os.path.expanduser(d)).exists():
-                return True
-        return False
-
-    def status(self) -> str:
-        """One-line status for --list-tools output."""
-        if self.inherits_from:
-            parent = TOOLS.get(self.inherits_from)
-            parent_name = parent.name if parent else self.inherits_from
-            if not self.is_detected():
-                return f"[MISSING]   {self.name:12s} → inherits from {parent_name}"
-            if parent and parent.is_detected():
-                return f"[DETECTED]  {self.name:12s} → inherits from {parent_name} ✓"
-            return f"[DETECTED]  {self.name:12s} → inherits from {parent_name} [parent NOT DETECTED]"
-
-        if self.is_detected():
-            target_paths = [t.path for t in self.targets]
-            if target_paths:
-                return f"[DETECTED]  {self.name:12s} → {', '.join(target_paths)}"
-            return f"[DETECTED]  {self.name:12s} → (no instruction targets)"
-
-        target_paths = [t.path for t in self.targets]
-        if target_paths:
-            return f"[MISSING]   {self.name:12s} → {', '.join(target_paths)}"
-        return f"[MISSING]   {self.name:12s}"
-
 
 # ── Tool registry ───────────────────────────────────────────────────────────
 
@@ -851,8 +817,6 @@ TOOLS: dict[str, AiTool] = {
     "claude-code": AiTool(
         id="claude-code",
         name="Claude Code",
-        detection_binaries=["claude"],
-        detection_dirs=["~/.claude"],
         mcp_registration="claude mcp add --scope user fw-context {bin}",
         agent_dirs_global=["~/.claude/agents"],
         agent_dirs_project=["{project}/.claude/agents"],
@@ -875,7 +839,6 @@ TOOLS: dict[str, AiTool] = {
     "opencode": AiTool(
         id="opencode",
         name="OpenCode",
-        detection_dirs=["~/.config/opencode"],
         mcp_config_file="~/.config/opencode/opencode.json",
         mcp_config_key="fw-context",
         agent_dirs_global=["~/.config/opencode/agents"],
@@ -904,9 +867,6 @@ TOOLS: dict[str, AiTool] = {
         # (kilo.ai/docs/getting-started/settings: ~/.config/kilo/kilo.jsonc,
         # on Windows C:\Users\<user>\.config\kilo; kilo.ai/docs/cli lists
         # kilo.json[c] there, thus mcp_config_file kilo.json is read).
-        # ~/.kilocode: the directory of the older Kilo Code releases.
-        detection_dirs=["~/.config/kilo", "~/.kilocode"],
-        inherits_from="opencode",
         mcp_config_file="~/.config/kilo/kilo.json",
         mcp_config_key="fw-context",
         agent_dirs_global=["~/.kilo/agents"],
@@ -931,15 +891,17 @@ TOOLS: dict[str, AiTool] = {
     "codex": AiTool(
         id="codex",
         name="Codex",
-        detection_dirs=["~/.codex"],
         mcp_registration="codex mcp add fw-context -- {bin}",
         agent_dirs_global=["~/.codex/agents"],
         agent_dirs_project=["{project}/.codex/agents"],
         agent_file_patterns=["*.toml"],
         # Codex requires `name` in an agent file.
         agent_strip_name=False,
-        skill_dirs_global=["~/.codex/skills"],
-        skill_dirs_project=["{project}/.codex/skills"],
+        # Codex reads its skills from .agents/skills only: $CWD and each
+        # directory up to the repository root, and $HOME (the Codex text
+        # "Build skills", read 2026-12-12).  It does not read .codex/skills.
+        skill_dirs_global=["~/.agents/skills"],
+        skill_dirs_project=["{project}/.agents/skills"],
         targets=[
             InstructionTarget(
                 path="~/.codex/rules/fw-context.md",
@@ -956,7 +918,6 @@ TOOLS: dict[str, AiTool] = {
     "cursor": AiTool(
         id="cursor",
         name="Cursor",
-        detection_dirs=["~/.cursor", "~/.config/Cursor"],
         mcp_config_file="~/.cursor/mcp.json",
         mcp_config_key="fw-context",
         agent_dirs_global=["~/.cursor/agents"],
@@ -978,15 +939,6 @@ TOOLS: dict[str, AiTool] = {
         ],
     ),
 }
-
-
-# ── Cross-tool agent directories ─────────────────────────────────────────────
-
-CROSS_TOOL_AGENT_DIRS_GLOBAL = ["~/.agents/agents"]
-CROSS_TOOL_AGENT_DIRS_PROJECT = ["{project}/.agents/agents"]
-
-CROSS_TOOL_SKILL_DIRS_GLOBAL = ["~/.agents/skills"]
-CROSS_TOOL_SKILL_DIRS_PROJECT = ["{project}/.agents/skills"]
 
 
 # ── Collision detection ─────────────────────────────────────────────────────

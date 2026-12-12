@@ -59,8 +59,8 @@ def test_only_a_failed_critical_check_is_missing_and_required():
 
 def _init_args(root: Path) -> argparse.Namespace:
     return argparse.Namespace(
-        tool=None, dry_run=False, force=False, no_prune=False, instructions_only=False, scope="project",
-        project=str(root), list_tools=False, quick=True, skip_doctor=False, skip_build=True,
+        dry_run=False, force=False, no_prune=False, instructions_only=False, scope="project",
+        project=str(root), quick=True, skip_doctor=False, skip_build=True,
         non_interactive=True, name=None,
     )
 

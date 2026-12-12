@@ -62,14 +62,15 @@ fw-context doctor --fix --only clang-resource
 `pipx install fw-context-mcp` works too. For the steps of each platform (Python, git, clang, the
 toolchain) and the install from source, see [Installation](docs/installation.md#install).
 
-Register fw-context with the supported coding agents detected in your project:
+Select the coding agents that you use, and register fw-context with them:
 
 ```bash
 cd /path/to/your/firmware
+fw-context ai-tools enable claude-code   # or: opencode, kilocode, codex, cursor
 fw-context init
 ```
 
-`fw-context init` also asks which LLM services you use. To change them later, run `fw-context llm setup`.
+fw-context does not detect the coding agents: `fw-context init` writes files only for the ones that you select, and asks for them when you selected none. `fw-context init` also asks which LLM services you use. To change them later, run `fw-context llm setup`.
 
 Build and index the firmware:
 

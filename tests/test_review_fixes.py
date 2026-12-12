@@ -205,9 +205,10 @@ class TestInitInstallsSkillsAndAgents:
     def test_pkg_dir_points_to_data_directory(self):
         """The _pkg_dir used for skill/agent installation must point to .../data/."""
         from fw_context_mcp.cli._init import _install_skills
+        from fw_context_mcp.config.tools import TOOLS
 
         try:
-            _install_skills()
+            _install_skills(list(TOOLS))
         except FileNotFoundError as e:
             pytest.fail(f"_install_skills raised FileNotFoundError: {e}")
         except PermissionError:
@@ -216,9 +217,10 @@ class TestInitInstallsSkillsAndAgents:
     def test_install_agents_does_not_raise(self):
         """_install_agents must not raise on a properly installed package."""
         from fw_context_mcp.cli._init import _install_agents
+        from fw_context_mcp.config.tools import TOOLS
 
         try:
-            _install_agents()
+            _install_agents(list(TOOLS))
         except FileNotFoundError as e:
             pytest.fail(f"_install_agents raised FileNotFoundError: {e}")
         except PermissionError:

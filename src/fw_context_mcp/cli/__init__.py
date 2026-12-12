@@ -293,9 +293,8 @@ def main() -> None:
     p_search.set_defaults(func=cmd_search)
 
     from ._init import cmd_init  # noqa: I001
-    p_init = sub.add_parser("init", help="Register fw-context with AI assistants and inject instructions")
-    p_init.add_argument(
-        "--tool", metavar="ID", help="Set up a specific tool (claude-code, opencode, kilocode, codex, cursor)"
+    p_init = sub.add_parser(
+        "init", help="Set up the project, and the AI tools that 'fw-context ai-tools' selects",
     )
     p_init.add_argument("--dry-run", action="store_true", help="Show what would be done without making changes")
     p_init.add_argument("--force", action="store_true", help="Overwrite even when collisions are detected")
@@ -317,9 +316,6 @@ def main() -> None:
     )
     p_init.add_argument("--project", metavar="DIR", help="Project root (for project-scoped targets)")
     p_init.add_argument(
-        "--list-tools", action="store_true", help="List supported AI assistants and their detection status"
-    )
-    p_init.add_argument(
         "--quick", action="store_true",
         help="Skip AI tool registration (still provisions project ID, config, deps, build, checklist)",
     )
@@ -328,7 +324,7 @@ def main() -> None:
     p_init.add_argument("--non-interactive", action="store_true", help="Disable interactive prompts (CI/pipe)")
     p_init.add_argument("--name", metavar="NAME", help="Project name in the global registry")
     p_init.set_defaults(
-        func=cmd_init, tool=None, dry_run=False, force=False, instructions_only=False, list_tools=False,
+        func=cmd_init, dry_run=False, force=False, instructions_only=False,
         quick=False, skip_doctor=False, skip_build=False, non_interactive=False,
     )
 
@@ -370,8 +366,8 @@ def main() -> None:
     p_qs.add_argument("--name", metavar="NAME", help="Project name in the global registry")
     p_qs.set_defaults(
         func=cmd_init, quick=True,
-        tool=None, scope="project", force=False,
-        instructions_only=False, list_tools=False,
+        scope="project", force=False,
+        instructions_only=False,
         dry_run=False, skip_doctor=False, skip_build=False, non_interactive=False,
     )
 
@@ -534,6 +530,31 @@ def main() -> None:
     p_cleanup.add_argument("--dry-run", action="store_true", help="Only list what would go")
     p_cleanup.add_argument("--project", metavar="DIR", help="Project root (default: cwd)")
     p_cleanup.set_defaults(func=cmd_cleanup)
+
+    # ── ai-tools — the AI tools that `init` sets up ──
+    from ..config.tools import TOOLS as _AI_TOOLS  # noqa: I001
+    from ._ai_tools import cmd_ai_tools_disable, cmd_ai_tools_enable, cmd_ai_tools_list  # noqa: I001
+    p_tools = sub.add_parser(
+        "ai-tools", help="Select the AI tools that 'fw-context init' sets up (fw-context detects none)",
+    )
+    p_tools_sub = p_tools.add_subparsers(dest="ai_tools_command")
+    p_tools_list = p_tools_sub.add_parser("list", help="Show each AI tool, its state, and the config file that sets it")
+    p_tools_list.add_argument("--project", metavar="DIR", help="Project root (default: cwd)")
+    p_tools_list.set_defaults(func=cmd_ai_tools_list)
+    for name, func, text in (
+        ("enable", cmd_ai_tools_enable, "Enable AI tools: 'fw-context init' then writes their files"),
+        ("disable", cmd_ai_tools_disable, "Disable AI tools: 'fw-context init' then writes no file of them"),
+    ):
+        p_tools_set = p_tools_sub.add_parser(name, help=text)
+        p_tools_set.add_argument("tools", nargs="+", metavar="ID", choices=list(_AI_TOOLS),
+                                 help=f"The ID of an AI tool: {', '.join(_AI_TOOLS)}")
+        p_tools_set.add_argument(
+            "--project", metavar="DIR", nargs="?", const="",
+            help="Write the state for one project only, to its .fw-context/local.toml "
+                 "(default: the project of the cwd). Without --project: the global config",
+        )
+        p_tools_set.set_defaults(func=func)
+    p_tools.set_defaults(func=cmd_ai_tools_list, project=None)
 
     from ._llm import cmd_llm, cmd_llm_key_delete, cmd_llm_key_set, cmd_llm_key_status  # noqa: I001
     p_llm = sub.add_parser(

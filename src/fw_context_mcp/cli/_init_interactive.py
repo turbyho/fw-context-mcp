@@ -954,6 +954,133 @@ def _custom_api_values(*, model_prompt: str = "Model", model_default: str = "dee
 # ── Config-first build resolution ───────────────────────────────────────
 
 
+def ai_tools_summary(selection) -> str:
+    """Give the selection of the AI tools as one line: the enabled tools, and each change of the project.
+
+    *selection* is a ``config._ai_tools.Selection``.  The line names the
+    layer of each state, thus the user sees why a tool of the machine gets
+    no file in this project.
+    """
+    from ..config._ai_tools import PROJECT
+    from ..config.tools import TOOLS
+
+    parts = []
+    for tool_id in selection.enabled:
+        layer = "this project" if selection.sources[tool_id] == PROJECT else "global"
+        parts.append(f"{TOOLS[tool_id].name} ({layer})")
+    text = ", ".join(parts) or "none"
+    off_here = [TOOLS[tool_id].name for tool_id, state in selection.states.items()
+                if not state and selection.sources[tool_id] == PROJECT]
+    if off_here:
+        text += f"; off in this project: {', '.join(off_here)}"
+    return text
+
+
+def no_ai_tools_advice() -> str:
+    """Give the lines that tell how to select the AI tools without the questions of ``init``."""
+    from ..config.tools import TOOLS
+
+    return (
+        "  [skip] AI tools: no tool is selected, thus init writes no file of an AI tool.\n"
+        f"         Select the tools that you use: fw-context ai-tools enable <id>  (IDs: {', '.join(TOOLS)})\n"
+        "         Then run 'fw-context init' again."
+    )
+
+
+def _prompt_ai_tools(current: list[str]) -> list[str] | None:
+    """Ask for the AI tools: numbers or IDs of the printed list.  Returns the IDs, or None for no answer.
+
+    ``none`` gives an empty list: the user uses no AI tool.  An empty
+    answer gives None, and the caller keeps the state of before.  WHY an
+    empty answer is not "no tool": the end of the input also gives an empty
+    answer (``_input``), and it must not write a selection.
+    """
+    from ..config.tools import TOOLS
+
+    ids = list(TOOLS)
+    print("  AI tools that fw-context can set up:")
+    for number, tool_id in enumerate(ids, 1):
+        mark = "x" if tool_id in current else " "
+        print(f"    {number}. [{mark}] {TOOLS[tool_id].name} ({tool_id})")
+    print("  Select only the tools that you use. fw-context writes the files of each selected tool.")
+    while True:
+        answer = _input("  Numbers or IDs, with commas between them; 'none' for no tool; Enter keeps the selection > ")
+        if not answer:
+            return None
+        if answer.lower() == "none":
+            return []
+        chosen: list[str] = []
+        unknown: list[str] = []
+        for word in (part.strip() for part in answer.split(",")):
+            if word.isdigit() and 1 <= int(word) <= len(ids):
+                chosen.append(ids[int(word) - 1])
+            elif word in TOOLS:
+                chosen.append(word)
+            elif word:
+                unknown.append(word)
+        if not unknown:
+            return [tool_id for tool_id in ids if tool_id in chosen]
+        print(f"  [warn] Not a row and not an ID: {', '.join(unknown)}")
+
+
+def resolve_ai_tools(project_root: Path, *, non_interactive: bool, dry_run: bool) -> list[str]:
+    """Return the IDs of the AI tools that ``init`` sets up for *project_root*; ask when it is necessary.
+
+    The selection comes from the config (``config._ai_tools``): the global
+    config gives the tools of the machine, and ``local.toml`` of the
+    project can change each one.  No step detects a tool.
+
+    - No selection: the function asks for the tools, and saves the answer
+      to the global config.  The question comes one time for each machine.
+    - A selection: the function shows it, and asks ``Change? [y/N]``.  A
+      change goes to the global config, or only to this project.
+    - Non-interactive, or a dry run: no question and no write.  Without a
+      selection, the function prints how to select the tools, and returns
+      an empty list: ``init`` then writes no file of an AI tool.
+    """
+    from ..config import _ai_tools
+    from ..config.tools import TOOLS
+
+    selection = _ai_tools.read_selection(project_root)
+    if not selection.made:
+        if non_interactive or dry_run:
+            print(no_ai_tools_advice())
+            return []
+        print("  AI tools: not selected")
+        chosen = _prompt_ai_tools([])
+        if chosen is None:
+            print(no_ai_tools_advice())
+            return []
+        path = _ai_tools.write_states({tool_id: tool_id in chosen for tool_id in TOOLS})
+        print(f"  [ok] AI tools saved to {path}")
+        return chosen
+
+    summary = ai_tools_summary(selection)
+    if dry_run:
+        print(f"  AI tools: {summary} (already configured)")
+        return selection.enabled
+    if not confirm_change("AI tools", summary, non_interactive=non_interactive):
+        return selection.enabled
+    chosen = _prompt_ai_tools(selection.enabled)
+    if chosen is None:
+        return selection.enabled
+    print("    1. For this machine: each project uses the selection (the global config)")
+    print("    2. For this project only (.fw-context/local.toml)")
+    if _input("  Where to save [1] > ") == "2":
+        # Only the difference from the machine goes to local.toml: a later
+        # change of the global config then still applies to the other tools.
+        machine = _ai_tools.read_selection().states
+        changes = {tool_id: tool_id in chosen for tool_id in TOOLS
+                   if (tool_id in chosen) != machine.get(tool_id, False)}
+        path = _ai_tools.write_states(
+            changes, project_root=project_root, remove=[tool_id for tool_id in TOOLS if tool_id not in changes],
+        )
+    else:
+        path = _ai_tools.write_states({tool_id: tool_id in chosen for tool_id in TOOLS})
+    print(f"  [ok] AI tools saved to {path}")
+    return _ai_tools.read_selection(project_root).enabled
+
+
 def resolve_build_system(
     project_root: Path,
     cfg,
