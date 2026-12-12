@@ -33,18 +33,32 @@ def _project_root(args: argparse.Namespace, *, required: bool) -> Path | None:
     of the current directory when ``fw-context init`` ran there, thus
     ``list`` shows the states that apply in that directory.
 
+    A project is a directory whose ``.fw-context/config.toml`` has
+    ``[project] id``, the test of ``get_project_status``.  WHY not the
+    directory ``.fw-context``: in the home directory that is the global
+    directory of fw-context, and the home directory then read as a project.
+    WHY the file and not ``config.load``: in the home directory the file is
+    the global config, and ``load`` refuses its LLM profiles as keys of a
+    project file.  This command must work there: it sets up the machine.
+
     Raises:
-        ValueError: ``--project`` names a project that ``fw-context init``
-            did not set up.  WHY an error: a write would make a
+        ValueError: ``--project`` names a directory that ``fw-context
+            init`` did not set up.  WHY an error: a write would make a
             ``.fw-context`` directory in a directory that is no project.
+        ConfigError: ``config.toml`` of the directory cannot be read, or
+            it is not valid TOML.
     """
+    from ..config import settings
     from ..utils import resolve_project_root
 
     given = getattr(args, "project", None)
     if given is None and required:
         return None
     root = resolve_project_root(given or None)
-    if (root / ".fw-context").is_dir():
+    project = settings.read_config_file(
+        root / settings._PROJECT_CONFIG_DIR / settings._PROJECT_CONFIG_NAME,
+    ).get("project")
+    if isinstance(project, dict) and project.get("id"):
         return root
     if given is None:
         return None

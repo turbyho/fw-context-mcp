@@ -54,6 +54,7 @@ def project(tmp_path: Path) -> Path:
     root = tmp_path / "proj"
     (root / ".git").mkdir(parents=True)
     (root / ".fw-context").mkdir()
+    (root / ".fw-context" / "config.toml").write_text('[project]\nid = "0123456789abcdef"\n', encoding="utf-8")
     return root
 
 
@@ -392,3 +393,17 @@ def test_list_shows_each_tool_with_the_file_that_sets_it(home: Path, project: Pa
     assert "enabled   (global config)" in lines[0]
     assert "disabled  (not set)" in lines[1]
     assert "disabled  (.fw-context/local.toml of this project)" in lines[4]
+
+
+def test_a_directory_with_only_the_global_directory_is_no_project(home: Path, tmp_path: Path, capsys):
+    """The home directory holds ``.fw-context``, the global directory: it has no project ID."""
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    (other / ".fw-context").mkdir()
+    (other / ".fw-context" / "config.toml").write_text("[index]\n", encoding="utf-8")
+
+    code = cli_ai_tools.cmd_ai_tools_disable(argparse.Namespace(tools=["cursor"], project=str(other)))
+
+    assert code == 1
+    assert not (other / ".fw-context" / "local.toml").exists()
+    assert "is not a fw-context project" in capsys.readouterr().err
