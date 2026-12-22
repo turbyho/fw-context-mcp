@@ -435,6 +435,58 @@ def _checkpoint_manifest(
     log.info("manifest checkpoint: %d listing(s) parsed so far, %.1fs", len(reparsed_tus), time.monotonic() - t0)
 
 
+def _mark_units_to_parse(
+    manifest: dict | None,
+    decisions: list[UnitDecision],
+    left: list[UnitKey],
+    project_root: Path,
+    db_dir: Path,
+    config_hash: str,
+) -> None:
+    """Give ``needs_reparse`` to the manifest entry of each unit whose rows this run can replace, before the first unit.
+
+    These are the units that the run decided to parse, and the listings in
+    *left*, which left the build: the files of the two have the stale mark
+    (``db._symbols.mark_stale_files``).
+
+    The manifest gets the entry of a parsed unit at the end of the run, or
+    at a checkpoint.  A run that stopped before that left rows of the new
+    text beside entries of the old text.  When the text then went back (a
+    checkout of another branch and back), each entry agreed with the disk,
+    and the next run parsed nothing:
+
+    * The rows of the units that the stopped run stored stayed in the index,
+      with symbols that no file holds.
+    * A definition of a unit that the stopped run did not reach was lost.  Its
+      row was in a stale file, thus a declaration of an earlier unit replaced
+      it.  The unit can also be one that the other branch does not build.
+
+    Only ``--force`` repaired such an index.  The mark makes the next run
+    parse all these units, also with the old text.  A parse gives the unit a
+    new entry without the mark, thus a checkpoint keeps the work of the run.
+    The entry of a listing that left goes at the end of the run.  After a run
+    that ended, only the units that failed or that wait for the places of
+    the C++ types have a mark (``_postprocess._step_update_manifest``).
+
+    A unit that the loop sets to parsed later (:func:`_hand_over`) gets no
+    mark: its files are not stale, thus no other unit replaced its rows, and
+    the unit that lost the header has the mark.
+
+    An error of the write stops the run: no unit is stored yet, and without
+    the marks a stop of this run leaves an index that no later run repairs.
+
+    WHY a write only when an entry got a mark: a run that parses nothing, or
+    only units without an entry (their entry is missing after a stop too),
+    does not change the manifest.
+    """
+    from ._manifest_updater import mark_pending_units
+    from .manifest import save
+
+    to_parse = {decision.key[0] for decision in decisions if not decision.unchanged} | {path for path, _ in left}
+    if manifest is not None and to_parse and mark_pending_units(manifest, to_parse, project_root):
+        save(manifest, db_dir, config_hash)
+
+
 def raise_if_superseded(db_dir: Path) -> None:
     """Raise :class:`IndexSuperseded` when another process owns the index.
 
@@ -1462,6 +1514,7 @@ def run(
     marker_written = pending_run or bool(left_at) or any(not decision.unchanged for decision in decisions)
     if marker_written:
         _run_marker.mark_pending(db_path.parent, config_hash)
+    _mark_units_to_parse(manifest, decisions, left, project_root, db_path.parent, config_hash)
     last_checkpoint = time.monotonic()
 
     log.info("", extra={"phase": f"Parsing ({len(units)} TUs)"})

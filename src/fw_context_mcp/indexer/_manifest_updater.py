@@ -222,9 +222,11 @@ def mark_pending_units(manifest: dict, paths: Collection[str], project_root: Pat
     *paths* holds the normalized paths (``ops._normalize_file_path``) of the
     units that the next index run must parse: the units whose rows do not
     follow the places of the C++ types of the build (``odr_pending_units``),
-    and the units whose parse or store failed (they keep the rows of their
-    last parse).  The status and the daemon read the manifest: without the
-    mark the entry of such a unit can read as current, and no run comes.
+    the units whose parse or store failed (they keep the rows of their
+    last parse), and, at the start of a run, the units whose rows it can
+    replace (``runner._mark_units_to_parse``).  The next run and
+    ``get_project_status`` read the mark: without it the entry of such a unit
+    can read as current.
     Each listing of a path gets the mark, because the two sets key a unit
     by its path.
     """

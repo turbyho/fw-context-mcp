@@ -226,9 +226,9 @@ def mark_stale_files(conn: sqlite3.Connection, config_hash: str, paths: Iterable
       already; the next run that parses the failed unit repairs it.
     * A run that stops keeps each row that a new row replaced, for example
       a declaration in place of the definition of a changed unit that the
-      run did not reach.  When that unit gets its earlier text back, the
-      next run does not parse it, and the definition is lost until the
-      unit changes again or a full run.
+      run did not reach.  The next run repairs it: it parses each unit
+      whose files had the mark, also when the text went back
+      (``runner._mark_units_to_parse``).
     """
     conn.execute(_STALE_FILES_DDL)
     conn.executemany(
