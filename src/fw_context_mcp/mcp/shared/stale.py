@@ -331,8 +331,8 @@ def _file_differs(path: str, stored_mtime: float, stored_hash: str = "") -> bool
     direction is readable from it: newer than the index means changed.  A
     stamp that moved backwards cannot be told from one the index never saw,
     and a write that kept the old stamp leaves nothing to see.  Each writer
-    of a row stores a hash now, thus only a row of an older index has none
-    (see ``_count_modified_files``).
+    of a row stores a hash, thus a row without one comes from an older index
+    or from a run that stopped (see ``_count_modified_files``).
 
     A missing file is a change: it was deleted since indexing.  A row with
     neither a hash nor a time says nothing, as in ``_count_modified_files``:
@@ -403,8 +403,10 @@ def _count_modified_files(
 
     A row without a hash has only its time, and only one direction is
     readable from it: newer than the stored time is a change.  Each writer
-    stores a hash now, and the index run gives one to an old header row
-    when the manifest proves it (``_backfill_header_source_hashes``); a row
+    stores a hash, and the index run gives one to an old header row
+    when the manifest proves it (``_backfill_header_source_hashes``).  A run
+    removes the hash of a header without an owner until it has its text
+    (``db.mark_texts_without_owner``), and a run that stopped leaves it so.  A row
     with neither a hash nor a time says nothing about a file that exists.  A
     file that is gone is a change, for every row: ``_file_differs`` gives the
     same answers.

@@ -4276,6 +4276,10 @@ For manual recovery, use `reindex_file` or `fw-context index`.
    Give the place of a class template to each unit that declares it and
    does not define it
    Parse again each unit whose rows hold a place that the merge changed
+   Then give each symbol the row of a full run (indexer/db/_shadows.py): the
+   index holds one row for each symbol, and it records each definition and
+   declaration that lost its row to another unit. When the winner goes,
+   parse again the unit that has the next one
 
 5. Linker scripts (after the C units, before the assembly; indexer/linker_script.py):
    Read the linker scripts that the build names

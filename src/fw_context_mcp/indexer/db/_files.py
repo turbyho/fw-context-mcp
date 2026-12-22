@@ -585,6 +585,7 @@ def _delete_rows_owned_by(
     from ._embeddings import stash_embeddings_for_files
     from ._inheritance import delete_inheritance_for_file, delete_overrides_for_file
     from ._refs import delete_refs_for_files
+    from ._shadows import delete_shadows_for_files
     from ._slots import delete_slot_facts_for_files
     from ._symbols import delete_macros_for_files
     from ._type_places import delete_type_places_for_files
@@ -617,6 +618,7 @@ def _delete_rows_owned_by(
     # their symbols: a stored place names a definition that the file holds.
     delete_type_places_for_files(conn, [fid for fid, _ in files])
     paths = [path for _, path in files if path]
+    delete_shadows_for_files(conn, config_hash, paths)
     delete_refs_for_files(conn, config_hash, paths, keep_instance_edges=keep_instance_edges)
     delete_slot_facts_for_files(conn, config_hash, paths, every_unit=not keep_instance_edges)
     conn.executemany(

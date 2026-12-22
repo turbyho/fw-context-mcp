@@ -18,7 +18,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -69,7 +69,10 @@ from .db import (
     delete_slot_facts_of_unit,
     delete_unit_places,
     drop_fts_triggers,
+    drop_rows_without_text,
+    ensure_owner_tables,
     files_claimed_before,
+    files_to_store_again,
     files_without_owner,
     forget_unit,
     get_file_hashes,
@@ -78,6 +81,7 @@ from .db import (
     load_type_places,
     load_unit_places,
     mark_stale_files,
+    mark_texts_without_owner,
     open_db,
     rebuild_fts,
     release_files,
@@ -86,15 +90,17 @@ from .db import (
     settle_stale_files,
     skip_form,
     slot_unit_key,
+    start_record,
     store_merged_types,
     store_template_places,
+    texts_without_owner,
     transaction,
     unclaimed,
     upsert_build_config,
     upsert_project,
     write_lock,
 )
-from .ops import _normalize_file_path
+from .ops import _build_filtered_file_content, _normalize_file_path
 
 if TYPE_CHECKING:
     from ._usr import TypeDecisions
@@ -293,6 +299,7 @@ def _settle_left(
     config_hash: str,
     db_dir: Path,
     project_root: Path,
+    left_reads: Mapping[str, Collection[str]],
 ) -> None:
     """At loop position *index*, give away the files of the listings that left before it.
 
@@ -305,6 +312,10 @@ def _settle_left(
     The claims of a listing that left are removed here, and not at the
     start of the run: a run that stops before this position leaves them,
     and the next run gives the files away.
+
+    *left_reads* gives the headers of each source file that left.  A header
+    that no unit owns can have the text of such a unit
+    (``db.mark_texts_without_owner``).
     """
     left = left_at.pop(index, [])
     if not left:
@@ -318,6 +329,9 @@ def _settle_left(
             release_ref_producer(conn, config_hash, unit_key)
             # The slot facts of the template instances of this listing.
             delete_slot_facts_of_unit(conn, config_hash, slot_unit_key(unit_key))
+            mark_texts_without_owner(
+                conn, config_hash, ownership.files_of(unit_key).union(left_reads.get(unit_key[0], ())),
+            )
     paths = unclaimed(
         (path for unit_key in left for path in ownership.files_of(unit_key)), skip_files, project_root,
     )
@@ -438,16 +452,19 @@ def _checkpoint_manifest(
 def _mark_units_to_parse(
     manifest: dict | None,
     decisions: list[UnitDecision],
-    left: list[UnitKey],
+    left_owners: Collection[UnitKey],
     project_root: Path,
     db_dir: Path,
     config_hash: str,
 ) -> None:
     """Give ``needs_reparse`` to the manifest entry of each unit whose rows this run can replace, before the first unit.
 
-    These are the units that the run decided to parse, and the listings in
-    *left*, which left the build: the files of the two have the stale mark
-    (``db._symbols.mark_stale_files``).
+    These are the units that the run decided to parse, and the listings that
+    left the build and owned a file (*left_owners*): the files of the two
+    have the stale mark (``db._symbols.mark_stale_files``).  Only the entry
+    of the listing that left gets the mark: another listing of its file can
+    stay in the build unchanged, the run then does not parse it, and nothing
+    removes its mark.
 
     The manifest gets the entry of a parsed unit at the end of the run, or
     at a checkpoint.  A run that stopped before that left rows of the new
@@ -482,8 +499,10 @@ def _mark_units_to_parse(
     from ._manifest_updater import mark_pending_units
     from .manifest import save
 
-    to_parse = {decision.key[0] for decision in decisions if not decision.unchanged} | {path for path, _ in left}
-    if manifest is not None and to_parse and mark_pending_units(manifest, to_parse, project_root):
+    if manifest is None:
+        return
+    to_parse = {decision.key[0] for decision in decisions if not decision.unchanged}
+    if mark_pending_units(manifest, to_parse, project_root, listings=left_owners):
         save(manifest, db_dir, config_hash)
 
 
@@ -685,6 +704,128 @@ def _changed_templates(before: TypeDecisions, after: TypeDecisions) -> set[str]:
     }
 
 
+def _store_units_again(
+    indexes: list[int],
+    types: TypeDecisions,
+    *,
+    conn: sqlite3.Connection,
+    config_hash: str,
+    units: list,
+    decisions: list[UnitDecision],
+    tu_headers: dict[int, list[dict]],
+    reparsed_tus: dict[int, str],
+    project_root: Path,
+    db_path: Path,
+    index_refs: bool,
+    vendor_patterns: list[str],
+    project_patterns: list[str],
+    build_dir_patterns: list[str] | None,
+) -> tuple[set[str], set[str]]:
+    """Parse and store the units at *indexes* (positions in *units*) after the loop, in the order given.
+
+    Each unit skips the files that the listings before it claimed, thus the
+    claims of the run stay as they are.  Returns the normalized paths of the
+    units that were stored, and of the units whose parse or store failed.
+    """
+    ownership = load_ownership(conn, config_hash)
+    existing_files = get_file_hashes(conn, config_hash)
+    stored: set[str] = set()
+    failed: set[str] = set()
+    for index in indexes:
+        unit, decision = units[index], decisions[index]
+        skip = frozenset(skip_form(files_claimed_before(ownership, decision.key, unit.language), project_root))
+        status, parsed, timing, _ = _parse_unit(unit, index_refs, set(skip), decision.hashes, types)
+        headers = None
+        if status == "updated":
+            with write_lock(db_path.parent, timeout=120.0):
+                status, _, _, _, headers = _process_unit(
+                    unit, config_hash, project_root, vendor_patterns, project_patterns, index_refs,
+                    db_path, existing_files, conn=conn, pre_parsed=parsed, parse_timing=timing,
+                    hashes=decision.hashes, build_dir_patterns=build_dir_patterns,
+                    skip_files=skip or None, listing=decision.key,
+                )
+        if status != "updated":
+            # The unit keeps its rows, as in the loop: the marks of the stale
+            # files end, else a later unit replaces a row of it.
+            settle_stale_files(conn, config_hash)
+            conn.commit()
+            failed.add(decision.key[0])
+            continue
+        stored.add(decision.key[0])
+        # The rows come from this parse now, thus the manifest takes the
+        # headers and the hashes of the text that it read, as the loop
+        # does: a header that changed after the loop and came back must
+        # read as a change.
+        if headers is not None:
+            tu_headers[index] = headers
+            reparsed_tus[index] = decision.hashes[0]
+    return stored, failed
+
+
+def _settle_shadowed_symbols(
+    *,
+    conn: sqlite3.Connection,
+    config_hash: str,
+    units: list,
+    decisions: list[UnitDecision],
+    failed: set[str],
+    tu_headers: dict[int, list[dict]],
+    reparsed_tus: dict[int, str],
+    project_root: Path,
+    db_path: Path,
+    index_refs: bool,
+    vendor_patterns: list[str],
+    project_patterns: list[str],
+    build_dir_patterns: list[str] | None,
+) -> int:
+    """Give each symbol the row that it has in a full run, and return the number of stored units.
+
+    A definition or a declaration that lost its row to a stronger or an
+    earlier one is in ``shadowed_symbols`` (``db/_shadows.py``).  When the
+    winner went, or an earlier candidate came, the unit of the right one did
+    not have to change, thus the loop did not parse it.  This function stores
+    the units of the two again, in the claim order, with each listing of
+    their files (the last rule of ``decide_units``).  Their files are stale
+    for this time (``db.mark_stale_files``): the first store gives the row, as
+    in a full run.
+
+    It runs in each run and reads only the database, thus it also repairs
+    what a stopped run or ``reindex_file`` left.  A unit whose parse failed
+    in this run is left out: it keeps its rows, and the next run parses it.
+    A unit that fails here goes into *failed*, for its mark in the manifest.
+    """
+    from ._odr import load_type_decisions
+
+    ownership = load_ownership(conn, config_hash)
+
+    def position_of(path: str) -> tuple[int, str, str] | None:
+        owner = ownership.owner_of(path)
+        return None if owner is None else claim_order(owner, ownership.languages[owner])
+
+    owners = (ownership.owner_of(path) for path in files_to_store_again(conn, config_hash, position_of))
+    sources = {owner[0] for owner in owners if owner is not None} - failed
+    indexes = [index for index, decision in enumerate(decisions) if decision.key[0] in sources]
+    if not indexes:
+        return 0
+    log.info("%d unit(s) parsed again: a symbol of another unit no longer hides theirs", len(indexes))
+    mark_stale_files(conn, config_hash, sorted(
+        {path for index in indexes for path in ownership.files_of(decisions[index].key)}
+    ))
+    # The marks are in a TEMP table, and their INSERT opened a transaction:
+    # it must not stay open during the parse.
+    conn.commit()
+    stored, failed_now = _store_units_again(
+        indexes, load_type_decisions(conn, config_hash),
+        conn=conn, config_hash=config_hash, units=units, decisions=decisions, tu_headers=tu_headers,
+        reparsed_tus=reparsed_tus, project_root=project_root, db_path=db_path, index_refs=index_refs,
+        vendor_patterns=vendor_patterns, project_patterns=project_patterns, build_dir_patterns=build_dir_patterns,
+    )
+    settle_stale_files(conn, config_hash)
+    conn.commit()
+    failed |= failed_now
+    return len(stored)
+
+
 def _settle_odr_merge(
     *,
     conn,
@@ -788,36 +929,13 @@ def _settle_odr_merge(
         store_template_places(conn, config_hash, new.templates)
         add_pending_units(conn, config_hash, {path_of(index) for index in affected})
 
-    ownership = load_ownership(conn, config_hash)
-    existing_files = get_file_hashes(conn, config_hash)
-    stored_paths: set[str] = set()
-    failed_paths = {path_of(index) for index in affected} & failed
-    for index in affected:
-        unit, decision, path = units[index], decisions[index], path_of(index)
-        if path in failed:
-            continue
-        skip = frozenset(skip_form(files_claimed_before(ownership, decision.key, unit.language), project_root))
-        status, parsed, timing, _ = _parse_unit(unit, index_refs, set(skip), decision.hashes, new)
-        headers = None
-        if status == "updated":
-            with write_lock(db_path.parent, timeout=120.0):
-                status, _, _, _, headers = _process_unit(
-                    unit, config_hash, project_root, vendor_patterns, project_patterns, index_refs,
-                    db_path, existing_files, conn=conn, pre_parsed=parsed, parse_timing=timing,
-                    hashes=decision.hashes, build_dir_patterns=build_dir_patterns,
-                    skip_files=skip or None, listing=decision.key,
-                )
-        if status == "updated":
-            stored_paths.add(path)
-            # The rows come from this parse now, thus the manifest takes the
-            # headers and the hashes of the text that it read, as the loop
-            # does: a header that changed after the loop and came back must
-            # read as a change.
-            if headers is not None:
-                tu_headers[index] = headers
-                reparsed_tus[index] = decision.hashes[0]
-        else:
-            failed_paths.add(path)
+    stored_paths, failed_now = _store_units_again(
+        [index for index in affected if path_of(index) not in failed], new,
+        conn=conn, config_hash=config_hash, units=units, decisions=decisions, tu_headers=tu_headers,
+        reparsed_tus=reparsed_tus, project_root=project_root, db_path=db_path, index_refs=index_refs,
+        vendor_patterns=vendor_patterns, project_patterns=project_patterns, build_dir_patterns=build_dir_patterns,
+    )
+    failed_paths = ({path_of(index) for index in affected} & failed) | failed_now
     for path in sorted(failed_paths):
         log.warning("places of C++ types: %s stays pending, its parse or store failed", path)
     with write_lock(db_path.parent, timeout=120.0), transaction(conn):
@@ -848,6 +966,77 @@ def _settle_odr_merge(
             store_template_places(conn, config_hash, again.templates)
             add_pending_units(conn, config_hash, late)
     return len(stored_paths)
+
+
+def _settle_texts_without_owner(
+    conn: sqlite3.Connection,
+    config_hash: str,
+    units: list,
+    decisions: list[UnitDecision],
+    tu_headers: Mapping[int, list[dict]],
+    build_dir_patterns: list[str] | None,
+    project_root: Path,
+    db_dir: Path,
+) -> None:
+    """Give each marked file without an owner the text that a full run gives it.
+
+    In a full run, the first unit that compiles a line of such a file writes
+    its text.  An incremental run does not parse that unit when it did not
+    change.  Thus this function runs the content pass of the units that
+    include a marked file, in the order of the run, until each file has a
+    text.  A file that no unit compiles a line of loses its row, as in a full
+    run (``db.drop_rows_without_text``).
+
+    The units come from this run (*tu_headers*), and from the manifest for a
+    unit that the run did not parse.  A marked file that no unit includes
+    stays as it is: it left the build, and ``coverage_purge`` removes it.
+
+    Each unit has a transaction of its own, thus the write lock is held for
+    one parse, as in ``_handle_unchanged``.  A run that stops between two of
+    them leaves the files without a hash, and the next run starts again.
+
+    The cost: real projects have one or two files without an owner (measured,
+    13 projects), and mostly the first reader gives the text, thus a run that
+    changed a reader of them parses one unit more.  Only a file whose lines
+    are all in an ``#if`` that no unit takes any more costs a parse of each
+    of its readers, one time.
+    """
+    marked = texts_without_owner(conn, config_hash)
+    if not marked:
+        return
+    reads = [
+        {header["path"] for header in tu_headers[index]} if index in tu_headers else decision.includes
+        for index, decision in enumerate(decisions)
+    ]
+    waiting = marked & frozenset().union(*reads)
+    if not waiting:
+        return
+    ownership = load_ownership(conn, config_hash)
+    log.info("%d file(s) without an owner get the text of their first reader", len(waiting))
+    with write_lock(db_dir, timeout=120.0), transaction(conn):
+        conn.executemany(
+            "UPDATE files SET content = '' WHERE config_hash = ? AND path = ?",
+            [(config_hash, path) for path in waiting],
+        )
+    for unit, decision, read in zip(units, decisions, reads, strict=True):
+        if not waiting:
+            return
+        if waiting.isdisjoint(read):
+            continue
+        skip = skip_form(files_claimed_before(ownership, decision.key, unit.language), project_root)
+        with write_lock(db_dir, timeout=120.0), transaction(conn, checkpoint=False):
+            _build_filtered_file_content(
+                conn, unit, config_hash, project_root, build_dir_patterns=build_dir_patterns,
+                skip_files=frozenset(skip) or None,
+            )
+        waiting = {
+            path for path in waiting
+            if not conn.execute(
+                "SELECT content FROM files WHERE config_hash = ? AND path = ?", (config_hash, path),
+            ).fetchone()[0]
+        }
+    with write_lock(db_dir, timeout=120.0), transaction(conn):
+        drop_rows_without_text(conn, config_hash, waiting)
 
 
 def _store_linker_scripts(
@@ -1448,12 +1637,19 @@ def run(
     # this run stashes the vectors of its own re-parse.
     with write_lock(db_path.parent, timeout=120.0), transaction(conn):
         clear_embedding_stash(conn)
+        # A version without the record of the shadowed symbols stored a unit:
+        # ownership.complete is empty, and the record starts from nothing.
+        ensure_owner_tables(conn)
+        start_record(conn, config_hash)
     decisions = decide_units(
         units, project_root, existing_files, manifest_lookup,
         header_stale_tus,
         force=force, hash_cache=header_hash_cache, header_table=manifest_header_table,
-        transient_defines=transient_defines, claims_recorded=ownership.recorded,
+        transient_defines=transient_defines, claims_recorded=ownership.complete,
     )
+    older = sum(decision.key in ownership.recorded - ownership.complete for decision in decisions)
+    if older:
+        log.info("%d unit(s) come from an older version of fw-context and are parsed one time", older)
     flags_hashes = [decision.hashes[1] for decision in decisions]
 
     # A listing that left the build gives its files away at its old position
@@ -1475,6 +1671,11 @@ def run(
             position = bisect.bisect_left(order, claim_order(unit_key, ownership.languages[unit_key]))
             left_at.setdefault(position, []).append(unit_key)
         log.info("%d listing(s) left the build; their files go to the next includer", len(left))
+
+    left_reads = {
+        path: {header for entry in (manifest_lookup or {}).get(path, ()) for header in entry.get("headers") or ()}
+        for path, _ in left
+    }
 
     # A file with rows and no owner: a run that stopped after a listing lost
     # the file and before the next includer claimed it, or rows from a
@@ -1514,7 +1715,11 @@ def run(
     marker_written = pending_run or bool(left_at) or any(not decision.unchanged for decision in decisions)
     if marker_written:
         _run_marker.mark_pending(db_path.parent, config_hash)
-    _mark_units_to_parse(manifest, decisions, left, project_root, db_path.parent, config_hash)
+    # The second listing of a file with the same flags has a number in its key
+    # (number_listings), and it owns nothing: thus each key here holds the
+    # flags hash of a manifest entry.
+    left_owners = {key for key in left if ownership.files_of(key)}
+    _mark_units_to_parse(manifest, decisions, left_owners, project_root, db_path.parent, config_hash)
     last_checkpoint = time.monotonic()
 
     log.info("", extra={"phase": f"Parsing ({len(units)} TUs)"})
@@ -1537,7 +1742,7 @@ def run(
         processed = i + 1
         _settle_left(
             i, left_at, ownership, decisions, awaiting, skip_files,
-            conn, config_hash, db_path.parent, project_root,
+            conn, config_hash, db_path.parent, project_root, left_reads,
         )
 
         # ── Phase 1: libclang parse of a changed unit (no lock) ──
@@ -1666,6 +1871,15 @@ def run(
             i, decisions, claimed, ownership, awaiting, skip_files,
             conn, config_hash, db_path.parent, project_root,
         )
+        if status == "updated":
+            # Before the checkpoint: a stop after it leaves the unit as
+            # current, and then only this mark tells the next run.  The rows
+            # of this run are right: the units that write them come in order.
+            read = decision.includes.union(
+                ownership.files_of(decision.key), (header["path"] for header in tu_headers.get(i, ())),
+            )
+            with write_lock(db_path.parent, timeout=120.0), transaction(conn, checkpoint=False):
+                mark_texts_without_owner(conn, config_hash, read & existing_files.keys())
 
         if updated and time.monotonic() - last_checkpoint >= MANIFEST_CHECKPOINT_S:
             # A manual operation that took the index wrote its own manifest;
@@ -1686,7 +1900,7 @@ def run(
     # them, thus their files that nobody claimed in this run lose their rows.
     _settle_left(
         len(units), left_at, ownership, decisions, awaiting, skip_files,
-        conn, config_hash, db_path.parent, project_root,
+        conn, config_hash, db_path.parent, project_root, left_reads,
     )
     # The loop of the C and C++ units is over: a row of a file that no unit
     # parsed again is the row that the post-processing keeps or removes, as
@@ -1710,6 +1924,16 @@ def run(
         manifest_lookup=manifest_lookup, project_root=project_root,
         db_path=db_path, index_refs=index_refs, vendor_patterns=vendor_patterns,
         project_patterns=project_patterns_list, build_dir_patterns=build_dir_patterns,
+    )
+    # After the merge of the types, which changes the USRs of the symbols.
+    updated += _settle_shadowed_symbols(
+        conn=conn, config_hash=config_hash, units=units, decisions=decisions, failed=failed_tus,
+        tu_headers=tu_headers, reparsed_tus=reparsed_tus, project_root=project_root, db_path=db_path,
+        index_refs=index_refs, vendor_patterns=vendor_patterns, project_patterns=project_patterns_list,
+        build_dir_patterns=build_dir_patterns,
+    )
+    _settle_texts_without_owner(
+        conn, config_hash, units, decisions, tu_headers, build_dir_patterns, project_root, db_path.parent,
     )
     # A unit that stays pending holds rows that do not follow the decisions,
     # and its entry can be fresh: the loop parsed it.  Only the manifest

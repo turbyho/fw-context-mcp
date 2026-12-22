@@ -14,12 +14,10 @@ Pipeline, per TU (``store_symbols_for_unit``):
   3. Insert new symbol rows — compute ``is_project`` from vendor/project
      LIKE patterns, extract function bodies from the text that the parse
      read, via cached reads
-  4. Detect symbols that moved between files without content changes —
-     preserve LLM analysis by updating file_id instead of re-inserting
-  5. Insert refs, the slot facts of the indirect calls, and inheritance
+  4. Insert refs, the slot facts of the indirect calls, and inheritance
      rows
-  6. Store macro definitions (per-TU replacement)
-  7. Fill ``files.content`` with ``#ifdef``-filtered text — tokenize the
+  5. Store macro definitions (per-TU replacement)
+  6. Fill ``files.content`` with ``#ifdef``-filtered text — tokenize the
      TU to find which lines are active for the build configuration
 
 No post-processing pass writes call edges here.  A cross-TU backfill once
@@ -89,16 +87,14 @@ from fw_context_mcp.indexer.db import (
     store_unit_places,
     upsert_file,
 )
-from fw_context_mcp.path_key import canonical_key, canonical_path, index_key, key_path
+from fw_context_mcp.path_key import canonical_key, canonical_path, index_key
 from fw_context_mcp.utils import (
     CPP_EXTENSIONS,
-    compute_content_hash,
     decode_source_lines,
     read_file_lines,
 )
 
 from ._parsed_text import decode_lines, file_of_parse, parsed_bytes, parsed_hash, parsed_hashes
-from .db._chunking import chunked
 from .db._files import FileIdLookup
 from .manifest import _is_generated_header
 from .skipped_ranges import collect_skipped_lines
@@ -125,7 +121,7 @@ def _cached_read_lines(abs_path: str, tu: Any = None) -> list[str] | None:
     The lines are the text that the parse of *tu* read, when *tu* loaded the
     file: a body is cut by the extents of that parse, and a read of the disk
     after the parse cut the text of a file saved meanwhile.  A file that the
-    parse did not load (the old file of a moved symbol) has no such text,
+    parse did not load has no such text,
     and the disk is its only source.  The decode is the one of the disk
     (``decode_source_lines``), thus an unchanged file gives the same lines.
 
@@ -197,30 +193,6 @@ def _read_body(
         "\n" if number in skipped else lines[number - 1]
         for number in range(start_line, end_line + 1)
     )
-
-
-def _compute_content_hash(
-    lines: list[str],
-    start_line: int,
-    end_line: int,
-    signature: str,
-    qualified_name: str,
-    docstring: str,
-    skipped: AbstractSet[int],
-) -> str:
-    """Stable hash of a symbol's body + identity for change detection.
-
-    Uses the actual body text (read from disk via libclang extents) so that
-    even a refactor preserving line count is detected.  Whitespace is stripped
-    so formatting-only changes are ignored.
-
-    *skipped* must be the same set that ``_read_body`` gets for the stored
-    body.  When the two disagree, the hash covers text that the index does
-    not hold, and a change inside a dead branch then reads as a changed
-    symbol.
-    """
-    body = _read_body(lines, start_line, end_line, skipped)
-    return compute_content_hash(body, qualified_name, signature, docstring)
 
 
 def _normalize_file_path(file_path: str, project_root: Path) -> str:
@@ -1012,7 +984,7 @@ def _store_symbol_rows(
     # Batch insert — a single SQL statement for all symbols in the TU
     # is orders of magnitude faster than individual INSERT per symbol.
     if rows:
-        insert_symbols_batch(conn, rows)
+        insert_symbols_batch(conn, rows, shadows=True)
     # The definition of each type with a merge key (also of a C tag) that is
     # not in the body of a type (_usr.odr_place), in the transaction of the
     # rows: the run decides the merge and the places of the class templates
@@ -1024,150 +996,6 @@ def _store_symbol_rows(
     return len(rows), file_proj
 
 
-
-
-def _detect_moved_symbols(
-    conn: sqlite3.Connection,
-    config_hash: str,
-    syms: list,
-    old_usrs: set[str],
-    file_id_cache: dict[str, int],
-    project_root: Path,
-    skipped: dict[Path, set[int]],
-    tu: Any = None,
-) -> None:
-    """Detect symbols that moved between files without content changes.
-
-    When a developer moves a function definition from ``a.cpp`` to ``b.cpp``
-    without editing the body, the symbol gets a new USR (because USR encodes
-    file path in some libclang configurations) or gets caught here when the
-    old USR still exists in the DB but the symbol's file changed.
-
-    Strategy: for each new symbol whose USR also exists in the previous
-    index (different file_id), compare content hashes.  If the hash is
-    identical, update the OLD row's file_id/line/column in place and
-    delete the DUPLICATE row that the current batch insert just created.
-
-    This preserves LLM analysis (``llm_analysis`` table is tied to
-    ``symbol_id``) across file moves — without this step, a moved function
-    would lose its pre-computed analysis and require re-analysis.
-
-    Content hash comparison uses the actual body text (via libclang extents)
-    so that pure-formatting changes that don't affect the hash are still
-    treated as "same body" even if whitespace differs.
-    """
-    moved = 0
-    for s in syms:
-        # Skip symbols that are pure-new (no old USR match) — they
-        # cannot be moved because there is no previous location.
-        if s.usr in old_usrs:
-            continue
-        normalized_sym_file = _normalize_file_path(s.file, project_root)
-        # Fetch the old row with its LLM analysis — we only preserve
-        # moves for symbols that actually have analysis (summary IS NOT NULL).
-        # Symbols without analysis are cheap to re-insert; the duplicate
-        # cleanup would add overhead without benefit.
-        old_row = conn.execute(
-            """SELECT s.id, s.file_id, s.qualified_name, s.signature, s.line, s.end_line,
-                      s.docstring, s.source, f.path as file_path,
-                      a.summary, a.inputs, a.outputs, a.model, a.analyzed_at
-               FROM symbols s
-               LEFT JOIN llm_analysis a ON a.symbol_id = s.id
-               JOIN files f ON f.id = s.file_id
-               WHERE s.usr = ? AND s.config_hash = ?""",
-            (s.usr, config_hash),
-        ).fetchone()
-        if old_row is None:
-            continue
-        # Only preserve moves for analyzed symbols — unanalyzed symbols
-        # are cheaper to re-insert from scratch than to verify content
-        # equality across file reads.
-        if old_row["summary"] is None:
-            continue
-        # Same file — not a move, nothing to do.
-        if old_row["file_id"] == file_id_cache[normalized_sym_file]:
-            continue
-
-        # The new body is the text of the parse, as _store_symbol_rows read it.
-        lines = _cached_read_lines(s.file, tu)
-        if lines is None:
-            continue
-        # Compare content hashes — same body + signature = same symbol.
-        # If hashes differ, the symbol was genuinely modified (not just
-        # moved), so we keep the new insert (old row will be cleaned up
-        # by _delete_old_for_tu on its original TU).
-        #
-        # Both sides must be filtered, or neither.  The old row lives in
-        # another file, and `skipped` covers THIS unit alone, thus that file
-        # has no entry in it.  Reading the old body from the disk therefore
-        # hashed every branch, while the new side hashed the filtered text.
-        # No symbol that holds an inactive branch could ever match, and its
-        # analysis was thrown away on a move that changed nothing.
-        #
-        # `symbols.source` already holds the filtered body of the old row —
-        # the same text that `_read_body` wrote for it.  Use it, and read
-        # the disk only for a row from before that column was filled.
-        old_stored = old_row["source"] or ""
-        if old_stored:
-            old_ch = compute_content_hash(
-                old_stored,
-                old_row["qualified_name"],
-                old_row["signature"],
-                old_row["docstring"],
-            )
-        else:
-            # WHY key_path and canonical_path: ``skipped`` is keyed by
-            # ``canonical_path`` (skipped_ranges), which gives the case of
-            # the disk.  ``Path.resolve()`` keeps the case of the spelling on
-            # macOS, thus a header reached through ``-I`` in another case
-            # found no ranges, and a pure move read as a change.
-            old_path = key_path(old_row["file_path"], project_root)
-            old_lines = _cached_read_lines(str(old_path))
-            if old_lines is None:
-                continue
-            old_ch = _compute_content_hash(
-                old_lines,
-                old_row["line"],
-                old_row["end_line"],
-                old_row["signature"],
-                old_row["qualified_name"],
-                old_row["docstring"],
-                skipped.get(old_path, frozenset()),
-            )
-        new_ch = _compute_content_hash(
-            lines, s.line, s.end_line, s.signature, s.qualified_name, s.docstring,
-            skipped.get(canonical_path(s.file), frozenset()),
-        )
-        if old_ch != new_ch:
-            continue
-
-        # ── Update old row in place, delete the duplicate ──
-        # The current batch insert already created a NEW row for this
-        # symbol.  We update the OLD row's location fields to point at
-        # the new file, then delete the duplicate.  LLM analysis and
-        # embedding rows remain linked to the old row's id.
-        # The key of files.path, also for a file outside the root.  Before,
-        # a file outside the root kept the name that libclang gave, which
-        # is not resolved, and the row did not match its files row.
-        new_rel = index_key(s.file, project_root)
-        conn.execute(
-            """UPDATE symbols SET file_id = ?, file_path = ?,
-               line = ?, col = ?, end_line = ?
-               WHERE id = ?""",
-            (file_id_cache[normalized_sym_file], new_rel, s.line, s.column, s.end_line, old_row["id"]),
-        )
-        # Delete the duplicate row created by this batch insert.
-        # We match by (config_hash, usr, id != old_row_id) — the duplicate
-        # is guaranteed to exist because we just inserted it.
-        dup_id = conn.execute(
-            "SELECT id FROM symbols WHERE config_hash = ? AND usr = ? AND id != ?",
-            (config_hash, s.usr, old_row["id"]),
-        ).fetchone()
-        if dup_id:
-            conn.execute("DELETE FROM symbols WHERE id = ?", (dup_id[0],))
-        moved += 1
-    if moved:
-        log.debug("Detected %d moved symbols", moved)
 
 
 def _owned_file_ids(
@@ -1184,39 +1012,6 @@ def _owned_file_ids(
     """
     paths = owned_paths if owned_paths is not None else {normalized_tu_path}
     return sorted({known[p][0] for p in paths if p in known})
-
-
-def _save_old_state(
-    conn: sqlite3.Connection,
-    normalized_tu_path: str,
-    known: FileIdLookup,
-    *,
-    owned_paths: set[str] | None = None,
-) -> set[str]:
-    """Return USRs of symbols that existed for the files this parse owns.
-
-    Used by :func:`_detect_moved_symbols` to detect symbols that moved
-    between files.
-
-    The set spans the TU plus the headers it claimed this run (*owned_paths*)
-    — exactly the rows :func:`_delete_old_for_tu` is about to delete.  A
-    symbol that stays in the same owned header must not look "new" to move
-    detection, or it would be treated as an incoming move from its own file.
-    Symbols owned by OTHER TUs are still excluded, even when they share a USR
-    because both include the same header.
-    """
-    file_ids = _owned_file_ids(known, normalized_tu_path, owned_paths)
-    if not file_ids:
-        return set()
-    usrs: set[str] = set()
-    for chunk in chunked(file_ids):
-        placeholders = ",".join("?" * len(chunk))
-        rows = conn.execute(
-            f"SELECT usr FROM symbols WHERE file_id IN ({placeholders})",
-            chunk,
-        ).fetchall()
-        usrs.update(r["usr"] for r in rows)
-    return usrs
 
 
 def _delete_old_for_tu(
@@ -1568,10 +1363,7 @@ def store_symbols_for_unit(
     if not skip_files or file_path not in skip_files:
         owned_paths.add(normalized_tu_path)
 
-    # ── Phase 1: Save USRs of old symbols ──
-    old_usrs = _save_old_state(conn, normalized_tu_path, known, owned_paths=owned_paths)
-
-    # ── Phase 2: Delete old symbols ──
+    # ── Delete the old symbols ──
     _delete_old_for_tu(conn, config_hash, normalized_tu_path, known, syms, owned_paths=owned_paths)
 
     # Record the claims of this listing in the transaction of its rows, thus
@@ -1657,9 +1449,6 @@ def store_symbols_for_unit(
                 "UPDATE files SET is_project = ? WHERE id = ? AND is_project < ?",
                 (ip, fid, ip),
             )
-        _detect_moved_symbols(
-            conn, config_hash, syms, old_usrs, file_id_cache, project_root, skipped, tu=tu,
-        )
 
     # Every path written to or matched against the database goes through the
     # one normaliser.  There used to be a second, local one here that omitted

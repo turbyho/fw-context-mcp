@@ -216,7 +216,9 @@ class _OldEntries:
         return self._all[file][0]
 
 
-def mark_pending_units(manifest: dict, paths: Collection[str], project_root: Path) -> int:
+def mark_pending_units(
+    manifest: dict, paths: Collection[str], project_root: Path, *, listings: Collection[tuple[str, str]] = (),
+) -> int:
     """Give ``needs_reparse`` to each entry of a unit in *paths*, and return how many entries got it.
 
     *paths* holds the normalized paths (``ops._normalize_file_path``) of the
@@ -227,8 +229,11 @@ def mark_pending_units(manifest: dict, paths: Collection[str], project_root: Pat
     replace (``runner._mark_units_to_parse``).  The next run and
     ``get_project_status`` read the mark: without it the entry of such a unit
     can read as current.
-    Each listing of a path gets the mark, because the two sets key a unit
+    Each listing of a path gets the mark, because these sets key a unit
     by its path.
+
+    *listings* holds ``(normalized path, flags hash)``: only the entry with
+    these flags gets the mark, and not the other listings of the file.
     """
     from .ops import _normalize_file_path
 
@@ -236,7 +241,10 @@ def mark_pending_units(manifest: dict, paths: Collection[str], project_root: Pat
     for entry in manifest.get("entries", []):
         file = entry.get("file", "")
         path = file if Path(file).is_absolute() else str(project_root / file)
-        if _normalize_file_path(path, project_root) in paths and not entry.get("needs_reparse"):
+        key = _normalize_file_path(path, project_root)
+        if entry.get("needs_reparse"):
+            continue
+        if key in paths or (key, entry.get("flags_hash", "")) in listings:
             entry["needs_reparse"] = True
             flagged += 1
     return flagged

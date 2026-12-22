@@ -55,6 +55,14 @@ def _definitions(db_dir: Path) -> dict[str, tuple[str, int]]:
         conn.close()
 
 
+def _text(db_dir: Path, path: str) -> str:
+    conn = sqlite3.connect(db_dir / "index.db")
+    try:
+        return conn.execute("SELECT content FROM files WHERE path = ?", (path,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
 def _marked_units(db_dir: Path) -> list[str]:
     manifest = json.loads(next(db_dir.glob("manifest.*.json")).read_text(encoding="utf-8"))
     return sorted(entry["file"] for entry in manifest["entries"] if entry.get("needs_reparse"))
@@ -142,6 +150,49 @@ def test_a_run_that_ends_leaves_no_mark(project) -> None:
     (root / "api.h").write_text(_API_H + "int more(void);\n", encoding="utf-8")
     _index(root, db_dir)
     assert _marked_units(db_dir) == []
+
+
+def test_a_listing_that_leaves_marks_no_other_listing(project) -> None:
+    """``a.c`` had two listings.  The one that stays did not change, thus no parse removes a mark from it."""
+    root, db_dir = project
+    database = root / "compile_commands.json"
+    one = json.loads(database.read_text(encoding="utf-8"))
+    database.write_text(json.dumps([one[0], *one]), encoding="utf-8")
+    _index(root, db_dir)
+    database.write_text(json.dumps(one), encoding="utf-8")
+    _index(root, db_dir)
+    assert _marked_units(db_dir) == []
+
+
+def test_the_text_of_a_header_whose_owner_left_before_a_checkpoint(project, monkeypatch) -> None:
+    """The checkpoint of the stopped run holds no entry of ``z.c``, which left the build and owned ``only.h``."""
+    root, db_dir = project
+    (root / "only.h").write_text("#pragma once\n#ifdef SELECT\nstruct only_z { int a; };\n#endif\n", encoding="utf-8")
+    (root / "a.c").write_text('#include "only.h"\n' + _A_C, encoding="utf-8")
+    (root / "z.c").write_text('#define SELECT\n#include "only.h"\nint z(void) { return 0; }\n', encoding="utf-8")
+    database = root / "compile_commands.json"
+    listings = json.loads(database.read_text(encoding="utf-8"))
+    of_z = {**listings[0], "file": "z.c", "arguments": [*listings[0]["arguments"][:-1], "z.c"]}
+    database.write_text(json.dumps([*listings, of_z]), encoding="utf-8")
+    _index(root, db_dir)
+    assert "only_z" in _text(db_dir, "only.h")
+
+    monkeypatch.setattr(runner, "MANIFEST_CHECKPOINT_S", 0.0)
+    database.write_text(json.dumps(listings), encoding="utf-8")
+    (root / "b.c").write_text(_B_C + "int more_b(void) { return 1; }\n", encoding="utf-8")
+    original = runner._settle_left
+
+    def settle(index: int, *args) -> None:
+        if index == 2:
+            raise runner.IndexTerminated("the test stops the run")
+        original(index, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_settle_left", settle)
+        with pytest.raises(runner.IndexTerminated):
+            _index(root, db_dir)
+    _index(root, db_dir)
+    assert _text(db_dir, "only.h") == "#pragma once\n\n\n\n"
 
 
 def test_a_run_stops_when_it_cannot_write_the_marks(project, monkeypatch) -> None:

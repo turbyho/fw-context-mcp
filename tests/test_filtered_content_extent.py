@@ -661,12 +661,13 @@ class TestContentHashMatchesTheStoredBody:
     def test_a_change_inside_a_dead_branch_does_not_change_the_hash(self) -> None:
         """Otherwise an untouched symbol reads as changed on every reindex.
 
-        ``_detect_moved_symbols`` compares this hash to decide whether a
-        symbol only moved.  A hash over text that the index does not hold
-        would answer "changed" for an edit the build never sees, and the LLM
-        analysis of that symbol would be thrown away.
+        The hash of the stored body finds the LLM analysis of a symbol in the
+        cache.  A hash over text that the index does not hold would answer
+        "changed" for an edit the build never sees, and the analysis of that
+        symbol would be made again.
         """
-        from fw_context_mcp.indexer.ops import _compute_content_hash, _read_body
+        from fw_context_mcp.indexer.ops import _read_body
+        from fw_context_mcp.utils import compute_content_hash
 
         before = [
             "int host(void)\n",       # 1
@@ -681,10 +682,10 @@ class TestContentHashMatchesTheStoredBody:
         after[3] = "    new_dead(1, 2, 3);\n"
         skipped = frozenset({3, 4, 5})
 
-        assert _compute_content_hash(
-            before, 1, 7, "int host()", "host", "", skipped
-        ) == _compute_content_hash(
-            after, 1, 7, "int host()", "host", "", skipped
+        assert compute_content_hash(
+            _read_body(before, 1, 7, skipped), "host", "int host()", "",
+        ) == compute_content_hash(
+            _read_body(after, 1, 7, skipped), "host", "int host()", "",
         )
         # And the body itself holds neither version of the dead call.
         body = _read_body(after, 1, 7, skipped)

@@ -485,3 +485,85 @@ def test_an_index_without_recorded_claims_parses_each_unit_one_time(owned_projec
     second = _index(proj)
     assert second.returncode == 0, second.stderr
     assert "0 updated, 3 unchanged" in _summary(second)
+
+
+_ONLY_CPP_H = """\
+#pragma once
+#ifdef __cplusplus
+struct only_cpp { int a; };
+#endif
+"""
+
+
+@pytest.fixture
+def header_for_cpp(tmp_path: Path, toolchain: Toolchain):
+    """``m.cpp`` owns ``only.h``; ``b.c`` and ``c.c`` include it, and it holds no code for them."""
+    proj = tmp_path / "proj"
+    src = proj / "src"
+    src.mkdir(parents=True)
+    _isolate_index_db(proj, tmp_path)
+    _write_file(src / "only.h", _ONLY_CPP_H)
+    _write_file(src / "m.cpp", '#include "only.h"\nint m_entry(void) { only_cpp value{1}; return value.a; }\n')
+    for name in ("b", "c"):
+        _write_file(src / f"{name}.c", f'#include "only.h"\nint {name}_entry(void) {{ return 1; }}\n')
+    write_compile_commands(proj / "compile_commands.json", [
+        {"directory": str(src), "file": name, "arguments": toolchain.arguments(name)}
+        for name in ("m.cpp", "b.c", "c.c")
+    ])
+    init = _cli(["init", "--project", str(proj)], cwd=proj, timeout=60)
+    assert init.returncode == 0, init.stderr
+    result = _index(proj)
+    assert result.returncode == 0, result.stderr
+    return proj
+
+
+def test_the_text_of_a_header_without_an_owner_is_the_text_of_its_first_reader(header_for_cpp: Path):
+    """``m.cpp`` drops the header: no unit compiles its struct, thus the text must not show it."""
+    proj = header_for_cpp
+    assert "only_cpp" in _content_snapshot(_db_path_for_project(proj))["src/only.h"]
+    _edit(proj / "src" / "m.cpp", "int m_entry(void) { return 1; }\n")
+    assert _index(proj).returncode == 0
+    assert _content_snapshot(_db_path_for_project(proj))["src/only.h"] == "#pragma once\n\n\n\n"
+    _assert_equals_rebuild(proj)
+
+
+def test_the_text_of_a_header_whose_owner_left_the_build(header_for_cpp: Path, toolchain: Toolchain):
+    proj = header_for_cpp
+    src = proj / "src"
+    write_compile_commands(proj / "compile_commands.json", [
+        {"directory": str(src), "file": name, "arguments": toolchain.arguments(name)} for name in ("b.c", "c.c")
+    ])
+    assert _index(proj).returncode == 0
+    assert "only_cpp" not in _content_snapshot(_db_path_for_project(proj))["src/only.h"]
+    _assert_equals_rebuild(proj)
+
+
+def test_the_text_of_a_header_that_its_owner_dropped_before_reindex_file(header_for_cpp: Path):
+    """``reindex_file`` writes the manifest entry of ``c.c`` without the header, thus only the claims name it.
+
+    The reader that stays, ``b.c``, comes before ``c.c``: no later unit
+    takes the header, and the run does not parse ``b.c``.
+    """
+    proj = header_for_cpp
+    src = proj / "src"
+    _edit(src / "only.h", "#pragma once\n#ifdef SELECT\nstruct only_c { int a; };\n#endif\n")
+    _edit(src / "m.cpp", "int m_entry(void) { return 1; }\n")
+    _edit(src / "c.c", '#define SELECT\n#include "only.h"\nint c_entry(void) { return 1; }\n')
+    assert _index(proj).returncode == 0
+    assert "only_c" in _content_snapshot(_db_path_for_project(proj))["src/only.h"]
+
+    _edit(src / "c.c", "int c_entry(void) { return 1; }\n")
+    assert "error" not in _reindex_file(proj, "src/c.c")
+    assert _index(proj).returncode == 0
+    assert _content_snapshot(_db_path_for_project(proj))["src/only.h"] == "#pragma once\n\n\n\n"
+    _assert_equals_rebuild(proj)
+
+
+def test_a_header_that_becomes_empty_has_no_row(header_for_cpp: Path):
+    """A row without a text makes each later run read all units again (``content_backfill_needed``)."""
+    proj = header_for_cpp
+    _edit(proj / "src" / "only.h", "")
+    _edit(proj / "src" / "m.cpp", '#include "only.h"\nint m_entry(void) { return 1; }\n')
+    assert _index(proj).returncode == 0
+    assert "src/only.h" not in _content_snapshot(_db_path_for_project(proj))
+    _assert_equals_rebuild(proj)

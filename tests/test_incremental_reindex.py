@@ -277,7 +277,7 @@ def indexed_project(c_project: Path):
 
 
 class TestContentHashHelpers:
-    """Tests for _read_file_lines, _read_body, _compute_content_hash."""
+    """Tests for read_file_lines, _read_body, compute_content_hash."""
 
     def test_read_file_lines_success(self, tmp_path: Path):
         from fw_context_mcp.utils import read_file_lines
@@ -308,58 +308,51 @@ class TestContentHashHelpers:
         assert _read_body(lines, 1, 10, frozenset()) == ""
 
     def test_compute_content_hash_deterministic(self):
-        from fw_context_mcp.indexer.ops import _compute_content_hash
+        from fw_context_mcp.utils import compute_content_hash
 
-        lines = ["void foo() {\n", "    return 42;\n", "}\n"]
-        h1 = _compute_content_hash(lines, 1, 3, "void foo()", "foo", "", frozenset())
-        h2 = _compute_content_hash(lines, 1, 3, "void foo()", "foo", "", frozenset())
-        assert h1 == h2
+        body = "void foo() {\n    return 42;\n}\n"
+        h1 = compute_content_hash(body, "foo", "void foo()", "")
+        assert h1 == compute_content_hash(body, "foo", "void foo()", "")
         assert len(h1) == 64  # full SHA256 hex
 
     def test_compute_content_hash_differs_on_body_change(self):
-        from fw_context_mcp.indexer.ops import _compute_content_hash
+        from fw_context_mcp.utils import compute_content_hash
 
-        lines1 = ["void foo() {\n", "    return 42;\n", "}\n"]
-        lines2 = ["void foo() {\n", "    return 99;\n", "}\n"]
-        h1 = _compute_content_hash(lines1, 1, 3, "void foo()", "foo", "", frozenset())
-        h2 = _compute_content_hash(lines2, 1, 3, "void foo()", "foo", "", frozenset())
+        h1 = compute_content_hash("void foo() {\n    return 42;\n}\n", "foo", "void foo()", "")
+        h2 = compute_content_hash("void foo() {\n    return 99;\n}\n", "foo", "void foo()", "")
         assert h1 != h2
 
     def test_compute_content_hash_differs_on_signature_change(self):
-        from fw_context_mcp.indexer.ops import _compute_content_hash
+        from fw_context_mcp.utils import compute_content_hash
 
-        lines = ["void foo(int x) {\n", "    return x;\n", "}\n"]
-        h1 = _compute_content_hash(lines, 1, 3, "void foo(int x)", "foo", "", frozenset())
-        h2 = _compute_content_hash(lines, 1, 3, "void foo(float x)", "foo", "", frozenset())
-        assert h1 != h2
+        body = "void foo(int x) {\n    return x;\n}\n"
+        assert compute_content_hash(body, "foo", "void foo(int x)", "") != compute_content_hash(
+            body, "foo", "void foo(float x)", "",
+        )
 
     def test_compute_content_hash_ignores_trailing_whitespace(self):
-        from fw_context_mcp.indexer.ops import _compute_content_hash
+        from fw_context_mcp.utils import compute_content_hash
 
-        lines1 = ["void foo() {\n", "    return 42;\n", "}\n"]
-        lines2 = ["void foo() {\n", "    return 42;\n", "}\n", "\n"]
-        h1 = _compute_content_hash(lines1, 1, 3, "void foo()", "foo", "", frozenset())
-        h2 = _compute_content_hash(lines2, 1, 4, "void foo()", "foo", "", frozenset())
-        # Extra trailing empty line stripped by body.strip()
-        assert h1 == h2
+        body = "void foo() {\n    return 42;\n}\n"
+        # The hash strips the body, thus an empty line at its end is no change.
+        assert compute_content_hash(body, "foo", "void foo()", "") == compute_content_hash(
+            body + "\n", "foo", "void foo()", "",
+        )
 
     def test_compute_content_hash_sensitive_to_internal_whitespace(self):
         """Indentation changes (spaces vs tabs) produce different hashes."""
-        from fw_context_mcp.indexer.ops import _compute_content_hash
+        from fw_context_mcp.utils import compute_content_hash
 
-        lines1 = ["void foo() {\n", "    return 42;\n", "}\n"]
-        lines2 = ["void foo() {\n", "\treturn 42;\n", "}\n"]
-        h1 = _compute_content_hash(lines1, 1, 3, "void foo()", "foo", "", frozenset())
-        h2 = _compute_content_hash(lines2, 1, 3, "void foo()", "foo", "", frozenset())
-        # Internal whitespace differences are preserved
+        h1 = compute_content_hash("void foo() {\n    return 42;\n}\n", "foo", "void foo()", "")
+        h2 = compute_content_hash("void foo() {\n\treturn 42;\n}\n", "foo", "void foo()", "")
         assert h1 != h2
 
     def test_compute_content_hash_includes_docstring(self):
-        from fw_context_mcp.indexer.ops import _compute_content_hash
+        from fw_context_mcp.utils import compute_content_hash
 
-        lines = ["void foo() {\n", "    return 42;\n", "}\n"]
-        h1 = _compute_content_hash(lines, 1, 3, "void foo()", "foo", "Does foo", frozenset())
-        h2 = _compute_content_hash(lines, 1, 3, "void foo()", "foo", "Does bar", frozenset())
+        body = "void foo() {\n    return 42;\n}\n"
+        h1 = compute_content_hash(body, "foo", "void foo()", "Does foo")
+        h2 = compute_content_hash(body, "foo", "void foo()", "Does bar")
         assert h1 != h2
 
 

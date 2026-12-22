@@ -81,6 +81,7 @@ _TABLES = (
         owner_path       TEXT NOT NULL,
         owner_flags_hash TEXT NOT NULL,
         language         TEXT,
+        shadows          INTEGER,
         PRIMARY KEY (config_hash, owner_path, owner_flags_hash)
     )""",
 )
@@ -106,11 +107,18 @@ class Ownership:
     language of each of them.  *owned* gives the files that each recorded
     unit claimed.  A recorded unit that claimed nothing is in *recorded*
     and not in *owned*.
+
+    *complete* holds each recorded unit whose store also recorded the
+    symbols that lost their row (``_shadows.py``).  It is empty when an older
+    version stored one unit of the build: that store can have replaced a row
+    of each other unit without a record.  The run parses each unit that is
+    not in it.
     """
 
     recorded: frozenset[UnitKey] = frozenset()
     owned: dict[UnitKey, frozenset[str]] = field(default_factory=dict)
     languages: dict[UnitKey, str] = field(default_factory=dict)
+    complete: frozenset[UnitKey] = frozenset()
 
     def files_of(self, unit: UnitKey) -> frozenset[str]:
         """Return the files that *unit* claimed, empty when it claimed none."""
@@ -202,7 +210,7 @@ def _tables_exist(conn: sqlite3.Connection) -> bool:
 
 
 def ensure_owner_tables(conn: sqlite3.Connection) -> None:
-    """Create the two tables when they are not there, and the column of the language in an older table.
+    """Create the two tables when they are not there, and the later columns in an older table.
 
     Plain ``execute`` calls, not ``executescript``: ``executescript`` commits
     the open transaction first, and a caller can be inside one.  The rows of
@@ -211,8 +219,11 @@ def ensure_owner_tables(conn: sqlite3.Connection) -> None:
     """
     for statement in _TABLES:
         conn.execute(statement)
-    if "language" not in {row[1] for row in conn.execute("PRAGMA table_info(owner_units)")}:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(owner_units)")}
+    if "language" not in columns:
         conn.execute("ALTER TABLE owner_units ADD COLUMN language TEXT")
+    if "shadows" not in columns:
+        conn.execute("ALTER TABLE owner_units ADD COLUMN shadows INTEGER")
 
 
 def load_ownership(conn: sqlite3.Connection, config_hash: str) -> Ownership:
@@ -226,7 +237,8 @@ def load_ownership(conn: sqlite3.Connection, config_hash: str) -> Ownership:
     """
     if not _tables_exist(conn):
         return Ownership()
-    if "language" not in {row[1] for row in conn.execute("PRAGMA table_info(owner_units)")}:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(owner_units)")}
+    if "language" not in columns:
         return Ownership()
     languages = {
         (row[0], row[1]): row[2]
@@ -236,6 +248,12 @@ def load_ownership(conn: sqlite3.Connection, config_hash: str) -> Ownership:
             (config_hash,),
         )
     }
+    shadows = {
+        (row[0], row[1]): row[2] for row in conn.execute(
+            "SELECT owner_path, owner_flags_hash, shadows FROM owner_units WHERE config_hash = ?", (config_hash,),
+        )
+    } if "shadows" in columns else {}
+    complete = frozenset() if None in shadows.values() else frozenset(unit for unit, done in shadows.items() if done)
     owned: dict[UnitKey, set[str]] = {}
     for row in conn.execute(
         "SELECT path, owner_path, owner_flags_hash FROM header_owners WHERE config_hash = ?",
@@ -247,6 +265,7 @@ def load_ownership(conn: sqlite3.Connection, config_hash: str) -> Ownership:
         recorded=frozenset(languages),
         owned={unit: frozenset(paths) for unit, paths in owned.items()},
         languages=languages,
+        complete=complete & languages.keys(),
     )
 
 
@@ -272,8 +291,10 @@ def record_claims(
         [(config_hash, path, owner_path, owner_flags_hash) for path in paths],
     )
     conn.execute(
-        "INSERT OR REPLACE INTO owner_units (config_hash, owner_path, owner_flags_hash, language) "
-        "VALUES (?, ?, ?, ?)",
+        # shadows = 1: the store of the unit, in the same transaction, records
+        # each symbol that gets no row (_shadows.py).
+        "INSERT OR REPLACE INTO owner_units (config_hash, owner_path, owner_flags_hash, language, shadows) "
+        "VALUES (?, ?, ?, ?, 1)",
         (config_hash, owner_path, owner_flags_hash, language),
     )
 
@@ -333,6 +354,66 @@ _FILES_WITH_ROWS = """
                    AND s.usr NOT LIKE 'asm:%' AND s.usr NOT LIKE 'ld:%')
            OR EXISTS (SELECT 1 FROM macros m WHERE m.file_id = f.id))
 """
+
+
+_WITHOUT_OWNER = """
+    NOT EXISTS (SELECT 1 FROM header_owners o
+                WHERE o.config_hash = files.config_hash AND o.path = files.path)"""
+
+
+def mark_texts_without_owner(conn: sqlite3.Connection, config_hash: str, paths: Iterable[str]) -> None:
+    """Mark the stored text of each file of *paths* that has no owner: its hash goes.
+
+    A unit that includes a file and has no cursor in it does not own the
+    file.  When no unit owns it, its text (``files.content``) is the text of
+    the first unit that compiles a line of it.  A change of any unit that
+    includes the file can change that answer: the text stayed the one of an
+    earlier owner, and ``read_file`` and ``search_content`` gave code that no
+    unit compiles.
+
+    WHY the hash: a row with a text and without a hash says that the text is
+    not proved, and the mark is in the transaction of the caller.  Thus a run
+    that stops leaves it, and the next run finds it
+    (:func:`texts_without_owner`).
+
+    *paths* must hold the files that the unit owned, and not only the files
+    that its manifest entry names: ``reindex_file`` and a checkpoint of a
+    stopped run write an entry without a header that the unit still owns.
+    """
+    ensure_owner_tables(conn)
+    conn.executemany(
+        f"UPDATE files SET source_hash = '' WHERE config_hash = ? AND path = ? AND content != '' AND {_WITHOUT_OWNER}",
+        [(config_hash, path) for path in paths],
+    )
+
+
+def texts_without_owner(conn: sqlite3.Connection, config_hash: str) -> set[str]:
+    """Return the path of each file with the mark of :func:`mark_texts_without_owner` that still has no owner.
+
+    Also a file without a text: a run that stopped in
+    ``runner._settle_texts_without_owner`` leaves one.
+    """
+    if not _tables_exist(conn):
+        return set()
+    return {
+        row[0] for row in conn.execute(
+            f"SELECT path FROM files WHERE config_hash = ? AND source_hash = '' AND {_WITHOUT_OWNER}", (config_hash,),
+        )
+    }
+
+
+def drop_rows_without_text(conn: sqlite3.Connection, config_hash: str, paths: Iterable[str]) -> None:
+    """Remove the row of each file of *paths* that has no text, no symbol and no macro, as a full run has none.
+
+    WHY not ``delete_orphan_files``: it keeps the row of a file of 0 bytes,
+    because a source file of 0 bytes is a unit.  A header of 0 bytes is not.
+    """
+    conn.executemany(
+        """DELETE FROM files WHERE config_hash = ? AND path = ? AND content = ''
+           AND NOT EXISTS (SELECT 1 FROM symbols s WHERE s.file_id = files.id)
+           AND NOT EXISTS (SELECT 1 FROM macros m WHERE m.file_id = files.id)""",
+        [(config_hash, path) for path in paths],
+    )
 
 
 def delete_ownership_for_build(conn: sqlite3.Connection, config_hash: str) -> None:

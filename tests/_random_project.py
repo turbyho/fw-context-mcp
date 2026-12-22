@@ -28,8 +28,8 @@ class _Function:
     gated: bool = False
     documented: bool = False
     weak: bool = False
-    #: The unit of a strong definition next to the weak one, as an
-    #: application gives its own handler in place of the one of a library.
+    #: The unit of a second, strong definition, as an application gives its
+    #: own handler in place of the weak one of a library.
     strong_place: str | None = None
 
 
@@ -46,6 +46,10 @@ class _Unit:
     includes: set[str]
     flags: list[str] = field(default_factory=list)
     blank_lines: int = 0
+    #: The unit includes ``gated.h``, a header without code for some units.
+    reads_gated: bool = False
+    #: The unit defines the macro that selects a part of ``gated.h``.
+    selects_gated: bool = False
     #: The function in a table of function pointers of the unit.
     in_table: str | None = None
     has_class: bool = False
@@ -60,6 +64,7 @@ class RandomProject:
         self._headers = {name: _Header(value=number) for number, name in enumerate(_HEADERS)}
         self._units = {name: self._new_unit() for name in ("a.c", "b.c", "m.cpp", "n.cpp")}
         self._functions: dict[str, _Function] = {}
+        self._gated_value = 0
         #: Further listings of a unit in compile_commands.json: its name and the flags.
         self._listings: list[tuple[str, list[str]]] = []
         for _ in range(8):
@@ -73,7 +78,10 @@ class RandomProject:
         return f"{operation.__name__.strip('_')}({operation(self) or ''})"
 
     def _new_unit(self) -> _Unit:
-        return _Unit(includes=set(self._random.sample(_HEADERS, 2)))
+        return _Unit(
+            includes=set(self._random.sample(_HEADERS, 2)),
+            reads_gated=self._random.random() < 0.6, selects_gated=self._random.random() < 0.5,
+        )
 
     def _a_unit(self) -> str:
         return self._random.choice(sorted(self._units))
@@ -128,10 +136,12 @@ class RandomProject:
         self._functions[name].weak ^= True
         return name
 
-    def _change_strong_definition(self) -> str:
+    def _change_second_definition(self) -> str:
         name = self._a_function()
         function = self._functions[name]
-        function.weak = True
+        # Mostly a weak and a strong one.  Two of one strength do not link,
+        # and an index run sees them while a function moves.
+        function.weak = self._random.random() < 0.7
         function.strong_place = None if function.strong_place else self._a_unit()
         return f"{name} in {function.strong_place}"
 
@@ -178,6 +188,20 @@ class RandomProject:
         self._units[name].in_table = self._random.choice([None, *self._callable()])
         return name
 
+    def _change_reader_of_gated(self) -> str:
+        name = self._a_unit()
+        self._units[name].reads_gated ^= True
+        return name
+
+    def _change_selection_of_gated(self) -> str:
+        name = self._a_unit()
+        self._units[name].selects_gated ^= True
+        return name
+
+    def _change_gated(self) -> str:
+        self._gated_value += 1
+        return str(self._gated_value)
+
     def _change_class(self) -> str:
         units = sorted(name for name in self._units if name.endswith(".cpp"))
         if not units:
@@ -223,18 +247,21 @@ class RandomProject:
         return f"{old} to {new}"
 
     def _add_listing(self) -> str:
+        # The flags of a unit or no flags: a macro that no other listing has
+        # gives another config_hash, thus a new build and a full run.
         name = self._a_unit()
-        self._listings.append((name, ["-DFEATURE=1", f"-DLISTING_{len(self._listings)}=1"]))
-        return name
+        flags = self._random.choice(([], ["-DFEATURE=1"]))
+        self._listings.append((name, list(flags)))
+        return f"{name} {flags}"
 
     def _remove_listing(self) -> str:
         return self._listings.pop()[0] if self._listings else ""
 
     _OPERATIONS: tuple[Callable[[RandomProject], str], ...] = (
         _add_function, _remove_function, _change_body, _move_function, _move_into_header,
-        _change_weak, _change_strong_definition, _change_include, _change_include_of_header, _change_macro,
+        _change_weak, _change_second_definition, _change_include, _change_include_of_header, _change_macro,
         _change_gate_of_header, _move_lines_of_header, _move_lines_of_unit, _change_flags, _change_table,
-        _change_class, _add_unit, _remove_unit, _rename_unit, _add_listing, _remove_listing,
+        _change_reader_of_gated, _change_selection_of_gated, _change_gated, _change_class, _add_unit, _remove_unit, _rename_unit, _add_listing, _remove_listing,
     )
 
     # ── The files ──
@@ -245,6 +272,7 @@ class RandomProject:
             path.unlink()
         self._write(root / "declarations.h", self._declarations())
         self._write(root / "classes.hpp", _CLASSES)
+        self._write(root / "gated.h", _GATED[self._gated_value % len(_GATED)].replace("@", str(self._gated_value)))
         for name in self._headers:
             self._write(root / f"{name}.h", self._text_of_header(name))
         for name in self._units:
@@ -291,6 +319,10 @@ class RandomProject:
         is_cpp = name.endswith(".cpp")
         text = '#include "declarations.h"\n' + "".join(f'#include "{header}.h"\n' for header in sorted(unit.includes))
         text += "\n" * unit.blank_lines
+        if unit.selects_gated:
+            text += "#define SELECT_GATED\n"
+        if unit.reads_gated:
+            text += '#include "gated.h"\n'
         if name == "a.c":
             text += "int g_feature;\n"
         if is_cpp and unit.has_class:
@@ -323,6 +355,26 @@ class RandomProject:
 _C_BEGIN = "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
 _C_END = "#ifdef __cplusplus\n}\n#endif\n"
 _OPERATIONS_TYPE = "typedef int (*run_t)(void);\nstruct operations { run_t run; int id; };\n"
+
+# The texts of ``gated.h``, one after the other.  A C unit has no cursor in
+# the first one: it reads the header and does not own it.  The second one has
+# no line for a C unit that does not select it, and the last one is empty.
+_GATED = ("""\
+#pragma once
+#ifdef __cplusplus
+struct only_cpp { int a@; };
+#elif defined(SELECT_GATED)
+/* The text of a unit that selects the header, @. */
+#else
+/* The text of each other unit, @. */
+#endif
+""", """\
+#ifdef __cplusplus
+extern int gated_@;
+#elif defined(SELECT_GATED)
+extern int gated_@;
+#endif
+""", "")
 
 _CLASSES = """\
 #pragma once

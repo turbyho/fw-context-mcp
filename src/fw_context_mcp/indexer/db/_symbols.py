@@ -67,6 +67,7 @@ from fw_context_mcp.utils import is_db_exception
 
 from ._chunking import chunked
 from ._connection import ConnectionCache
+from ._shadows import Candidate, record_shadows, stored_rows
 
 __all__ = [
     "_expand_query",
@@ -214,16 +215,14 @@ def mark_stale_files(conn: sqlite3.Connection, config_hash: str, paths: Iterable
     the files that the run handed to it.  From there the upsert keeps the
     first definition, as an index run did before the marks.
 
+    A row that gives way is not forgotten: ``_shadows.py`` records it, and
+    the end of the run gives each USR the row of a full run
+    (``runner._settle_shadowed_symbols``).
+
     Limits:
 
-    * A unit that the run does not parse gives no row again.  A deleted
-      definition thus loses its symbol, also when an unchanged unit
-      declares it (that build does not link).
-    * After a failed unit, a definition that moved to a later unit, or to
-      a file that the run hands to a later unit, can be lost as before.
-      The next run that parses the unit with the moved definition repairs
-      it.  An earlier unit can have replaced a row of the failed unit
-      already; the next run that parses the failed unit repairs it.
+    * An earlier unit can have replaced a row of a unit that failed.  The
+      next run that parses the failed unit repairs it.
     * A run that stops keeps each row that a new row replaced, for example
       a declaration in place of the definition of a changed unit that the
       run did not reach.  The next run repairs it: it parses each unit
@@ -316,6 +315,8 @@ def _drop_old_data_of_stale_rows(conn: sqlite3.Connection, keys: Iterable[tuple[
 def insert_symbols_batch(
     conn: sqlite3.Connection,
     rows: list[tuple],
+    *,
+    shadows: bool = False,
 ) -> int:
     """Insert symbol rows, promoting declaration→definition on USR conflict.
 
@@ -368,6 +369,11 @@ def insert_symbols_batch(
     Without this guard, a declaration row arriving AFTER a current
     definition would overwrite ``is_definition`` back to 0 — breaking the
     call graph.
+
+    *shadows* records each symbol that gets no row, or that loses it to a
+    row of this call (``_shadows.py``).  The store of a C or C++ unit asks
+    for it.  The assembly and the linker scripts do not: each run writes all
+    their rows again.
     """
 
     # The two last values are optional: (link_name, is_tentative).
@@ -376,6 +382,8 @@ def insert_symbols_batch(
     conn.execute(_STALE_FILES_DDL)
     if conn.execute("SELECT 1 FROM temp.stale_files LIMIT 1").fetchone() is not None:
         _drop_old_data_of_stale_rows(conn, [(row[0], row[4]) for row in full])
+    config_hash = full[0][0] if full else ""
+    before = stored_rows(conn, config_hash, {row[4] for row in full}) if shadows else {}
     cur = conn.executemany(
         """INSERT INTO symbols
            (config_hash, file_id, file_path, name_tokens, usr, name, qualified_name, kind,
@@ -412,6 +420,10 @@ def insert_symbols_batch(
            )) OR EXISTS (SELECT 1 FROM temp.stale_files r WHERE r.file_id = symbols.file_id)""",
         full,
     )
+    if shadows:
+        record_shadows(
+            conn, config_hash, before, [Candidate(row[4], row[2], row[11], row[23], row[25]) for row in full],
+        )
     return cur.rowcount  # approximate with ON CONFLICT DO UPDATE WHERE (used for logging only)
 
 

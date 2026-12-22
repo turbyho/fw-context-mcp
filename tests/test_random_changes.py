@@ -27,10 +27,20 @@ pytestmark = pytest.mark.libclang
 _PROJECT_ID = "0" * 32
 _STEPS = 5
 
+#: After a change of ``_random_project.py`` a seed gives another project:
+#: then select the seeds again.  The second row fails when a header without
+#: an owner keeps its text (``runner._settle_texts_without_owner`` without
+#: effect), and the third row when a symbol that lost its row does not come
+#: back (``runner._settle_shadowed_symbols`` without effect).
+_SEEDS = (
+    0, 1, 2, 3, 4,
+    15, 23, 48, 51, 53,
+    28, 31,
+)
+
 #: Each of these seeds fails when a stopped run leaves no marks
-#: (``runner._mark_units_to_parse`` without effect).  After a change of
-#: ``_random_project.py``, select seeds again in the same way.
-_SEEDS_WITH_STOPS = (100, 103, 106, 107, 109, 113, 119, 120, 124, 127, 133, 134)
+#: (``runner._mark_units_to_parse`` without effect).
+_SEEDS_WITH_STOPS = (100, 106, 107, 113, 114, 118, 119, 120, 121, 122, 124, 128)
 
 
 def _index(root: Path, db_dir: Path) -> str:
@@ -83,7 +93,7 @@ def places(tmp_path: Path) -> tuple[Path, Path, Path]:
     return root.resolve(), tmp_path / "incremental", tmp_path / "full"
 
 
-@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("seed", _SEEDS)
 def test_random_changes(seed: int, places: tuple[Path, Path, Path], sdk_toolchain) -> None:
     root, db_dir, full_dir = places
     toolchain = sdk_toolchain("arm-zephyr")
