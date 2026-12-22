@@ -42,6 +42,7 @@ class _FakeEmbedder:
     name = "fake-embedder"
     max_tokens = 512
     document_settings = ""
+    dim = 4
 
     def embed_documents(self, texts):
         return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
@@ -162,7 +163,7 @@ def test_an_index_run_embeds_only_the_symbols_whose_text_changed(one_build, monk
         llm_config=LLMConfig(embed_model="fake-embedder", analyze_symbols=False),
     )
 
-    # The description starts with "<kind> <name>, ..." (_rebuild_desc_rows).
+    # The description starts with "<kind> <name>, ..." (_descriptions).
     assert [text.split(",", 1)[0] for text in counting.texts] == ["function step_three"]
     # By name: step_three sorts before step_two.
     assert _embedded(db_path) == [*ALL_EMBEDDED[:2], ("step_three", True), *ALL_EMBEDDED[2:]]

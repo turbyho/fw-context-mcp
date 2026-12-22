@@ -30,7 +30,7 @@ from ..llm.embedder_factory import get_embedder
 from ..utils import SAFE_EXCEPT, is_fatal, remove_stale_tmp
 from . import _run_marker
 from .db import open_db
-from .db._embeddings import _blob_to_vec, _vec_to_blob
+from .db._embeddings import _vec_to_blob
 from .db._projects import EMBEDDABLE_KINDS
 
 log = logging.getLogger(__name__)
@@ -55,7 +55,7 @@ def _embed_model_key(embed_model: str, embed_bodies: bool) -> str:
     return f"{embed_model}:{version}"
 
 
-# The kinds whose body is in the description, in chunks (_rebuild_desc_rows).
+# The kinds whose body is in the description, in chunks (_descriptions).
 _BODY_KINDS = frozenset({"function", "method", "constructor", "destructor"})
 
 
@@ -124,37 +124,26 @@ def _reuse_vectors(
     adds noise and no quality.
 
     The rows go in batches of 500 symbols, the read of the donors too: the
-    blobs of a few thousand symbols at once, and the list of floats that
-    the vec0 write takes for each chunk, would use a large part of the
+    blobs of a few thousand symbols at once would use a large part of the
     memory.
 
-    *dim* is the dimension of a vector that serves.  The vec0 table is one
-    for all builds of the database, and a vector of another length must not
-    reach it.
+    *dim* is the dimension of the model.  A donor of an earlier model of the
+    same name can have another one, and it does not serve.
     """
-    from .db import embeddings_of_equal_symbols, get_vec_dim, take_stashed_embeddings
+    from .db import embeddings_of_equal_symbols, take_stashed_embeddings
 
-    try:
-        vec_dim = get_vec_dim(conn)
-    except SAFE_EXCEPT as e:
-        if is_fatal(e):
-            raise
-        vec_dim = None
-    if vec_dim is not None and vec_dim != dim:
-        return rows
     rest: list = []
     from_stash = from_builds = 0
     for start in range(0, len(rows), 500):
         batch_rows = rows[start:start + 500]
         keys = {row["id"]: (model, content_hash(row), row["is_project"]) for row in batch_rows}
-        found = take_stashed_embeddings(conn, model, set(keys.values()))
+        found = take_stashed_embeddings(conn, model, dim, set(keys.values()))
         stashed = found.keys() & set(keys.values())
-        found = embeddings_of_equal_symbols(conn, model, set(keys.values()) - found.keys()) | found
+        found = embeddings_of_equal_symbols(conn, model, dim, set(keys.values()) - found.keys()) | found
         batch: list[tuple[sqlite3.Row, list[tuple[int, bytes]]]] = []
         for row in batch_rows:
             chunks = found.get(keys[row["id"]])
-            # Each chunk must have the length of the build's dimension.
-            if chunks and all(len(blob) == dim * 4 for _, blob in chunks):
+            if chunks:
                 batch.append((row, chunks))
                 if keys[row["id"]] in stashed:
                     from_stash += 1
@@ -190,71 +179,96 @@ def _store_vectors(
     ``(symbol_id, chunk_index)``, and a symbol can have more chunks than
     before.
 
-    The order is vec0 first, then ``embeddings``.  WHY: the hash in
-    ``embeddings`` tells the next run that the symbol is done.  A run that
-    stopped between the two left a symbol with the hash and without a row in
-    vec0, and no later run repaired it.  Each part has a
-    transaction of its own: ``upsert_embeddings_vec`` rolls back the
-    connection when it fails (sqlite-vec is not loaded, another dimension),
-    and that must not take the other table with it.
+    The two tables change in one transaction: the hash in ``embeddings``
+    tells the next run that the symbol is done, thus it must not be there
+    without the row of the search.  An error of the write is an error of the
+    step, and the build gets the "partial" stamp.  Before, it was a warning
+    in the log, and the search missed the symbols for good.
+
+    Without sqlite-vec, only ``embeddings`` gets the vectors, and the search
+    reads them there.
 
     ``build_configs.embedding_dim`` goes with the first vectors.  WHY not at
     the end of the step: without it the next run took each vector of the build
     for missing, thus a first run that stopped lost all its work.
     """
-    from .db import upsert_embeddings, upsert_embeddings_vec, write_lock
+    from .db import copy_vectors_to_search, get_vec_dim, upsert_embeddings, write_lock
     from .db._connection import transaction
 
-    with write_lock(db_dir, timeout=30.0):
-        with transaction(conn, checkpoint=False):
-            for start in range(0, len(replaced_ids), 500):
-                ids = replaced_ids[start:start + 500]
-                marks = ",".join("?" * len(ids))
-                conn.execute(f"DELETE FROM embeddings WHERE symbol_id IN ({marks})", ids)  # noqa: S608 — placeholders only
-                try:
-                    conn.execute(
-                        f"DELETE FROM vec_symbols WHERE config_hash = ? AND symbol_id IN ({marks})",  # noqa: S608 — placeholders only
-                        (config_hash, *ids),
-                    )
-                except sqlite3.OperationalError:
-                    pass  # sqlite-vec not loaded — the virtual table does not exist
+    has_vec0 = get_vec_dim(conn) is not None
+    with write_lock(db_dir, timeout=30.0), transaction(conn, checkpoint=False):
+        for start in range(0, len(replaced_ids), 500):
+            ids = replaced_ids[start:start + 500]
+            marks = ",".join("?" * len(ids))
+            conn.execute(f"DELETE FROM embeddings WHERE symbol_id IN ({marks})", ids)  # noqa: S608 — placeholders only
+            if has_vec0:
+                conn.execute(
+                    f"DELETE FROM vec_symbols WHERE config_hash = ? AND symbol_id IN ({marks})",  # noqa: S608 — placeholders only
+                    (config_hash, *ids),
+                )
+        upsert_embeddings(conn, rows)
+        if has_vec0:
+            copy_vectors_to_search(conn, sorted({row[0] for row in rows}))
+        conn.execute("UPDATE build_configs SET embedding_dim = ? WHERE config_hash = ?", (dim, config_hash))
+
+
+def _complete_vec0(conn, model: str, dim: int, db_dir: Path) -> None:
+    """Make vec0 hold each vector of *model* with *dim* numbers that ``embeddings`` holds.  No text is embedded.
+
+    The table is made again when it has another dimension.  A row can be
+    absent: an earlier run had no sqlite-vec, or a build with a model of
+    another dimension made the table again, which removed the rows of each
+    build.  A symbol with an equal hash is not embedded again, thus only this
+    function brings its row back.
+
+    WHY for each build of the database and not for one: a new table is empty
+    for all of them, and the run can be for one build (``--variant``).
+    """
+    from .db import copy_vectors_to_search, get_vec_dim, init_vec_table, symbols_not_in_search, write_lock
+    from .db._connection import transaction
+
+    table_dim = get_vec_dim(conn)
+    if table_dim is None:
+        return
+    if table_dim != dim:
+        log.info("Embeddings: the table of the search changes from %d to %d numbers (model=%s)", table_dim, dim, model)
+        with write_lock(db_dir, timeout=30.0):
+            init_vec_table(conn, dim, recreate=True)
+    missing = symbols_not_in_search(conn, model, dim)
+    for start in range(0, len(missing), 500):
+        with write_lock(db_dir, timeout=30.0), transaction(conn, checkpoint=False):
+            copy_vectors_to_search(conn, missing[start:start + 500])
+    if missing:
+        log.info("Embeddings: the vectors of %d symbols added to the table of the search (model=%s)", len(missing), model)
+
+
+def _dimension_of_model(embedder: Embedder) -> int:
+    """Return how many numbers a vector of the model has.
+
+    The model tells it, and not a vector of the database: the model can
+    change under one name (a tag that is pulled again), and the name, the
+    text and the settings of the old vectors are then equal.  The Ollama
+    backend knows it from the request that reads ``max_tokens``.  A backend
+    that does not know it yet embeds one short text.
+
+    Raises:
+        EmbeddingsIncomplete: The model gives no vector, after three requests
+            as for a batch.  A sentence-transformers model that is not
+            installed gives the error of its backend.
+    """
+    if embedder.dim is not None:
+        return embedder.dim
+    for attempt in range(3):
         try:
-            upsert_embeddings_vec(conn, [
-                (symbol_id, chunk_index, config_hash, _blob_to_vec(blob)) for symbol_id, chunk_index, blob, _, _ in rows
-            ])
+            [vector] = embedder.embed_documents(["x"])
+            return len(vector)
         except SAFE_EXCEPT as e:
             if is_fatal(e):
                 raise
-            log.warning("vec0 batch insert failed (sqlite-vec may not be loaded): %s", e)
-        with transaction(conn, checkpoint=False):
-            upsert_embeddings(conn, rows)
-            conn.execute("UPDATE build_configs SET embedding_dim = ? WHERE config_hash = ?", (dim, config_hash))
-
-
-def _dimension_of_database(conn) -> int | None:
-    """Return the dimension that a vector must have to serve in the database, or None when it is not known.
-
-    The vec0 table decides.  A new database has it with a default dimension
-    and no rows, thus there is no vector to take.  WHY not the dimension of the build that embeds:
-    after a change of the model, the first build makes the table again, and
-    the next build still has the old dimension; it then took none of the
-    vectors that the first one had made.  Without the table (sqlite-vec is
-    not loaded), the newest build with vectors decides.
-    """
-    from .db import get_vec_dim
-
-    try:
-        dim = get_vec_dim(conn)
-    except SAFE_EXCEPT as e:
-        if is_fatal(e):
-            raise
-        dim = None
-    if dim is not None:
-        return dim
-    row = conn.execute(
-        "SELECT embedding_dim FROM build_configs WHERE embedding_dim IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-    ).fetchone()
-    return None if row is None else int(row[0])
+            if attempt == 2:
+                raise EmbeddingsIncomplete(f"the embedding model gives no vector ({e}); no embeddings were written") from e
+            time.sleep(2)
+    raise AssertionError("the loop returns or raises")
 
 
 def _chunk_body(source: str, max_chars: int) -> list[str]:
@@ -651,7 +665,7 @@ def _build_embeddings(
     vectors go into the two tables (:func:`_store_vectors`):
 
     * ``upsert_embeddings`` — legacy BLOB table (backward compatibility).
-    * ``upsert_embeddings_vec`` — ``sqlite-vec`` vec0 table for KNN search.
+    * ``vec_symbols`` — ``sqlite-vec`` vec0 table for KNN search.
 
     Raises:
         EmbeddingsIncomplete: Ollama is not reachable, the model is not
@@ -732,10 +746,9 @@ def _build_embeddings(
     # Safety gate: only skip when a previous embedding pass stored a known
     # embedding_dim for this build config.  On the very first run (no stored
     # dim) no symbol of the build is skipped, and each one takes a vector of
-    # an equal text (phase 1b) or goes to the model.  When the first vector of
-    # the model has another dimension (the model changed), vec0 is made again
-    # and the step embeds each symbol of this build.
-    existing_hashes: dict[int, str] = {}
+    # an equal text (phase 1b) or goes to the model.
+    # {symbol_id: (content hash, numbers of the vector)}
+    existing: dict[int, tuple[str, int]] = {}
     stored_dim: int | None = None
     try:
         _dim_row = conn.execute(
@@ -746,17 +759,16 @@ def _build_embeddings(
             stored_dim = _dim_row["embedding_dim"]
     except sqlite3.OperationalError:
         pass
-    incremental_ok = stored_dim is not None
-    if incremental_ok:
+    if stored_dim is not None:
         try:
             _hash_rows = conn.execute(
-                """SELECT e.symbol_id, e.content_hash
+                """SELECT e.symbol_id, e.content_hash, length(e.embedding) / 4 AS dim
                    FROM embeddings e
                    JOIN symbols s ON s.id = e.symbol_id
                    WHERE e.model = ? AND s.config_hash = ? AND e.chunk_index = 0""",
                 (model, config_hash),
             ).fetchall()
-            existing_hashes = {r["symbol_id"]: r["content_hash"] for r in _hash_rows}
+            existing = {r["symbol_id"]: (r["content_hash"], r["dim"]) for r in _hash_rows}
         except sqlite3.OperationalError:
             pass  # content_hash column missing (pre-migration) — fall back to full embed
 
@@ -794,41 +806,54 @@ def _build_embeddings(
         log.info("No definition symbols to embed (model=%s)", model)
         return
 
-    # Save full row set before incremental filter — needed for dim-change restart.
-    _all_rows = rows
     # Keep only symbols whose content changed or which lack an embedding for
-    # this model key.  When incremental_ok is False (no stored dim yet) the
-    # filter is a no-op.
-    if incremental_ok:
-        to_embed = [
-            r for r in rows if existing_hashes.get(r["id"]) != content_hash(r)
-        ]
-        skipped = len(rows) - len(to_embed)
-        if skipped:
-            log.info(
-                "Embeddings: %d/%d symbols unchanged — skipped (model=%s)",
-                skipped, len(rows), model,
-            )
-        rows = to_embed
-        if not rows:
-            log.info("All symbols already embedded (model=%s) — nothing to do", model)
-            return
+    # this model key.  A vector of another dimension comes from an earlier
+    # model of the same name, and the query cannot compare with it.
+    unchanged = {r["id"] for r in rows if existing.get(r["id"], ("", 0))[0] == content_hash(r)}
+    from .db import get_vec_dim
 
-    # ── Phase 1b: the vectors that exist for an equal text ──
-    # Only with a known dimension: a vector of another length (embed_dim
-    # changed) must not reach vec0.
-    known_dim = _dimension_of_database(conn)
-    if known_dim is not None:
-        rows = _reuse_vectors(conn, rows, model, config_hash, known_dim, db_dir, content_hash)
-        if not rows:
-            log.info("All symbols took a vector that exists (model=%s) — nothing to do", model)
-            return
+    def take_stored(dim: int) -> list:
+        """Use each stored vector with *dim* numbers, and return the symbols that have none."""
+        rest = [r for r in rows if r["id"] not in unchanged or existing[r["id"]][1] != dim]
+        if len(rest) < len(rows):
+            log.info("Embeddings: %d/%d symbols unchanged — skipped (model=%s)", len(rows) - len(rest), len(rows), model)
+        # The vectors that stay must be in the table of the search, and a new
+        # vector must fit into it.  For the symbols of one file
+        # (reindex_file), only the second: an older gap of the build is the
+        # work of an index run.
+        if symbol_ids is None or get_vec_dim(conn) != dim:
+            _complete_vec0(conn, model, dim, db_dir)
+        return _reuse_vectors(conn, rest, model, config_hash, dim, db_dir, content_hash)
+
+    # A backend that does not know its dimension yet has to send a request or
+    # to load the model.  Thus the dimension of the table applies first, when
+    # the vectors of the build agree with it, and the model confirms it only
+    # when a symbol is left.  WHY not the request first: the stored vectors
+    # of a re-parse are lost after this run, and a server that does not
+    # answer must not cost them.
+    table_dim = get_vec_dim(conn)
+    assumed_dim = table_dim if table_dim is not None else stored_dim
+    if {existing[symbol_id][1] for symbol_id in unchanged} - {assumed_dim}:
+        assumed_dim = None
+    if embedder.dim is not None or assumed_dim is None:
+        dim = _dimension_of_model(embedder)
+        remaining = take_stored(dim)
+    else:
+        dim = assumed_dim
+        remaining = take_stored(dim)
+        if remaining and (model_dim := _dimension_of_model(embedder)) != dim:
+            dim = model_dim
+            remaining = take_stored(dim)
+    rows = remaining
+    if not rows:
+        log.info("Each symbol has a vector (model=%s) — nothing to embed", model)
+        return
 
     target_ids = sorted({r["id"] for r in rows})
     log.info(
         "Embeddings: %d symbols to embed (model=%s, %s)",
         len(target_ids), model,
-        "first vectors of the build" if not incremental_ok else "incremental",
+        "first vectors of the build" if stored_dim is None else "incremental",
     )
 
     # Build contextual descriptions — flowing sentences instead of token lists.
@@ -836,20 +861,9 @@ def _build_embeddings(
     # embedding recall by -35% failures vs token-boundary lists.
     MAX_EMBED_BATCH_SYMBOLS = 10
 
-    desc_rows: list[tuple[dict, int, str]] = []
-
-    def _rebuild_desc_rows() -> None:
-        """(Re)build description rows from the current ``rows`` list.
-
-        Clears and refills ``desc_rows`` — called once before Phase 2 and
-        again when a dim change forces a full rebuild.
-        """
-        desc_rows.clear()
-        for r in rows:
-            for ci, text in enumerate(_descriptions(r, max_body_chars)):
-                desc_rows.append((r, ci, text))
-
-    _rebuild_desc_rows()
+    desc_rows: list[tuple[Any, int, str]] = [
+        (r, ci, text) for r in rows for ci, text in enumerate(_descriptions(r, max_body_chars))
+    ]
 
     # ── Phase 2: Generate and store embeddings incrementally ──
     # Write each 200 vectors: a run that stops loses only the ones after the
@@ -859,20 +873,19 @@ def _build_embeddings(
 
     CHUNK_VECTORS = 200
     total = 0
-    embedding_dim: int | None = None
     chunk_blob: list[tuple[int, int, bytes, str, str]] = []
     first_chunk = True
 
     def _flush_chunk() -> None:
         """Write the vectors that wait to the two tables."""
         nonlocal first_chunk, total
-        if not chunk_blob or embedding_dim is None:
+        if not chunk_blob:
             return
         # The first write removes the old vectors of each symbol that this
         # step embeds.  The unchanged symbols keep theirs: this makes repeated
         # `fw-context index` runs incremental.
         _store_vectors(
-            conn, config_hash, embedding_dim, db_dir, chunk_blob, replaced_ids=target_ids if first_chunk else [],
+            conn, config_hash, dim, db_dir, chunk_blob, replaced_ids=target_ids if first_chunk else [],
         )
         first_chunk = False
         total += len(chunk_blob)
@@ -925,52 +938,6 @@ def _build_embeddings(
             failed_batches += 1
             last_failure = _last_exc
             continue
-
-        if embedding_dim is None and embs:
-            embedding_dim = len(embs[0])
-            log.info("Embedding dimension detected: %d (model=%s)", embedding_dim, model)
-            from .db import get_vec_dim, init_vec_table
-
-            actual_dim = None
-            try:
-                actual_dim = get_vec_dim(conn)
-            except SAFE_EXCEPT as e:
-                if is_fatal(e):
-                    raise
-                log.warning("vec0 dimension read failed (non-fatal): %s", e)
-
-            dim_changed = actual_dim is not None and actual_dim != embedding_dim
-            if dim_changed:
-                log.info("Embedding dimension changed %d → %d — forcing full rebuild", actual_dim, embedding_dim)
-                try:
-                    init_vec_table(conn, embedding_dim, recreate=True)
-                except SAFE_EXCEPT as e:
-                    if is_fatal(e):
-                        raise
-                    log.warning("vec0 table recreation failed (non-fatal): %s", e)
-                rows = _all_rows
-                target_ids.clear()
-                target_ids.extend(sorted({r["id"] for r in rows}))
-                chunk_blob.clear()
-                first_chunk = True
-                total = 0
-                _rebuild_desc_rows()
-                batch_num = 0
-                _phase2_idx = 0
-                _done_ids.clear()
-                # The restart embeds each row again: a batch that failed
-                # before it is not missing after it.
-                failed_batches = 0
-                last_failure = None
-                log.info("Restarting embeddings with new dimension %d...", embedding_dim)
-                continue
-            else:
-                try:
-                    init_vec_table(conn, embedding_dim)
-                except SAFE_EXCEPT as e:
-                    if is_fatal(e):
-                        raise
-                    log.warning("vec0 table ensure failed (non-fatal): %s", e)
 
         blob_rows = [
             (r["id"], ci, _vec_to_blob(emb), model, content_hash(r))

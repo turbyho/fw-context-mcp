@@ -318,13 +318,12 @@ class TestBuildEmbeddingsIncremental:
             "A changed symbol must be re-embedded on the next run"
         )
 
-    def test_vec0_failure_does_not_discard_blob_write(self, populated_db, tmpdir):
-        """vec0 insert failure must not roll back the legacy BLOB embeddings.
+    def test_the_table_of_a_new_database_takes_the_dimension_of_the_model(self, populated_db, tmpdir):
+        """The first vectors of a new database are stored, although its vec0 table has another dimension.
 
-        The fake embedder returns dim=8 while the vec0 table is created with
-        the 1024-dim default, so ``upsert_embeddings_vec`` fails.  That failure
-        is non-fatal and must leave the BLOB row intact — otherwise the next
-        incremental run re-embeds everything.
+        The fake embedder returns dim=8, and a new database has the vec0
+        table with the 1024-dim default.  The step makes the table again;
+        otherwise the next incremental run embeds everything again.
         """
         from fw_context_mcp.indexer._embedding import _build_embeddings
 

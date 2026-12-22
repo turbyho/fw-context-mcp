@@ -149,21 +149,33 @@ def symbols_without_embedding(conn: sqlite3.Connection, config_hash: str) -> lis
     row of chunk 0 has no embedding.  The row of chunk 0 is also the row
     that ``_build_embeddings`` reads for its content hash.
 
+    A definition also counts when ``vec_symbols`` does not hold each of its
+    vectors: the search by meaning reads that table and does not find it.
+    The next index run copies the stored vectors, or embeds the symbol when
+    its vector comes from another model.  Without sqlite-vec, the
+    search reads ``embeddings``, thus ``embeddings`` alone decides.
+
     WHY a gap can occur: a re-parse of one file deletes the symbols of its
     translation unit, also the symbols of the headers that it includes, and
     inserts them again with new ids.  ``ON DELETE CASCADE`` removes their
     embeddings.  Measured on a project of 7 builds with 4 300 to 8 400
-    definitions each: 36 ms for the 7 builds together.
+    definitions each: about 65 ms for one build.
     """
+    from ._embeddings import VEC_ROWID, get_vec_dim
+
+    not_in_search = (
+        f" OR s.id IN (SELECT symbol_id FROM embeddings WHERE {VEC_ROWID} NOT IN (SELECT rowid FROM vec_symbols))"
+        if get_vec_dim(conn) is not None else ""
+    )
     placeholders = ", ".join("?" * len(EMBEDDABLE_KINDS))
     rows = conn.execute(
         f"""SELECT s.id FROM symbols s
             WHERE s.config_hash = ?
               AND s.is_definition = 1
               AND s.kind IN ({placeholders})
-              AND NOT EXISTS (SELECT 1 FROM embeddings e
-                              WHERE e.symbol_id = s.id AND e.chunk_index = 0)
-            ORDER BY s.id""",
+              AND (NOT EXISTS (SELECT 1 FROM embeddings e
+                               WHERE e.symbol_id = s.id AND e.chunk_index = 0){not_in_search})
+            ORDER BY s.id""",  # noqa: S608 — placeholders and fixed text only
         (config_hash, *EMBEDDABLE_KINDS),
     ).fetchall()
     return [row[0] for row in rows]

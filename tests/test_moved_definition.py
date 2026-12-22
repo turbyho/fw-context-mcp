@@ -17,6 +17,7 @@ import pytest
 
 from tests._toml import toml_string
 from tests._toolchains import Toolchain, write_compile_commands, write_sources
+from tests._vectors import add_to_search
 
 pytestmark = pytest.mark.libclang
 
@@ -413,7 +414,7 @@ def test_a_vector_table_without_its_module_stops_no_run(root, toolchain):
 def test_a_replaced_row_stashes_its_embedding_and_loses_its_vector(root, toolchain):
     """The embedding step takes the vector of an unchanged text back from the stash; the vector of the row goes."""
     from fw_context_mcp.indexer.db import mark_stale_files, open_db
-    from fw_context_mcp.indexer.db._embeddings import init_vec_table, upsert_embeddings_vec
+    from fw_context_mcp.indexer.db._embeddings import init_vec_table
     from fw_context_mcp.indexer.db._symbols import _drop_old_data_of_stale_rows
 
     _write(root, toolchain, {"z.cpp": "int helper() { return 1; }\n"}, ["z.cpp"])
@@ -426,7 +427,7 @@ def test_a_replaced_row_stashes_its_embedding_and_loses_its_vector(root, toolcha
             "SELECT id, config_hash, usr FROM symbols WHERE name = 'helper'"
         )]
         init_vec_table(conn, dim=4, recreate=True)
-        upsert_embeddings_vec(conn, [(symbol_id, 0, config_hash, [0.1, 0.2, 0.3, 0.4])])
+        add_to_search(conn, [(symbol_id, 0, config_hash, [0.1, 0.2, 0.3, 0.4])])
         mark_stale_files(conn, config_hash, ["z.cpp"])
 
         _drop_old_data_of_stale_rows(conn, [(config_hash, usr)])

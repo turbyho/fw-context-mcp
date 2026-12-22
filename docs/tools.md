@@ -3495,7 +3495,8 @@ fw-context collects during indexing. The two other values:
 
 - `"partial"`: the last index run wrote `manifest.json`, but its
   embeddings are not complete: the embedding model was not reachable (for
-  example Ollama does not run), or batches of the model failed. The
+  example Ollama does not run), batches of the model failed, or the write
+  of the vectors failed. The
   symbols, the references and the header tracking are complete, thus the
   build is current, and no query answer carries a state for it. Only
   `semantic_search` and `smart_search` can miss symbols. The `_warning`
@@ -3574,8 +3575,11 @@ the config asks for embeddings (`[llm] enabled` and `[index]
 index_embeddings`) and an embedding step wrote to the build before. The
 search by meaning (`semantic_search`, `smart_search`) does not find these
 definitions. A re-parse with `reindex_file(with_analysis=False)`
-leaves them, and the stamp of the last index run does not show it. The
-action is `fw-context index`, and the run in progress, or the run of a
+leaves them, and the stamp of the last index run does not show it. A
+definition also counts here when its vector is not in the table of the
+search, for example after a different build changed to a model with another
+dimension. When the vector is from the model of the config, the next index
+run copies it and embeds no text again. The action is `fw-context index`, and the run in progress, or the run of a
 reason, does the embeddings too. A project of several builds names each
 build with its number, as for the analysis. A build with the stamp
 `partial` gets no such text: its `_warning` names the repair.
@@ -4334,6 +4338,14 @@ run, thus a run that stops continues from the last stored vectors.
 share the new vectors of the same text. The vectors from before the command
 stay in the builds that the command did not reach, but no other symbol takes
 them.
+
+`vec_symbols` holds the vectors of all builds, and each vector has the same
+dimension. When a build changes to a model with another dimension,
+fw-context makes the table again, and the other builds have no rows in it.
+Each index run with embeddings compares the two tables. It copies the
+absent vectors of its model from `embeddings`, for all builds, and embeds
+no text again. When the model gives another dimension under the same name,
+the run embeds the texts of the build again.
 
 The `EmbeddingPhase` prefers `vec0` when available, in an index built
 after fw-context added this feature. The `EmbeddingPhase` falls back to

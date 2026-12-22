@@ -33,7 +33,6 @@ __all__ = [
     "stash_embeddings_for_symbols",
     "take_stashed_embeddings",
     "upsert_embeddings",
-    "upsert_embeddings_vec",
 ]
 
 import logging
@@ -209,6 +208,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS vec_symbols USING vec0(
 """
 
 
+#: The rowid of a vector in ``vec_symbols``, from the key of ``embeddings``.  A
+#: body has some tens of chunks at most, thus the rowids of two symbols never meet.
+VEC_ROWID = "symbol_id * 1000000 + chunk_index"
+
+
 def init_vec_table(conn: sqlite3.Connection, dim: int | None = None, *, recreate: bool = False) -> None:
     """Create the vec0 virtual table if it does not exist.
 
@@ -259,10 +263,13 @@ def get_vec_dim(conn: sqlite3.Connection) -> int | None:
     already created the table with the fallback dimension (1024).  Comparing
     against that stale value would mask a model switch.
 
-    Returns ``None`` when the table does not exist or the dimension cannot
-    be parsed.
+    Returns ``None`` when the table does not exist, when the dimension cannot
+    be parsed, or when this connection has no sqlite-vec: the table is then
+    in the file, and no statement can use it.  The search reads
+    ``embeddings`` in this case.
     """
     try:
+        conn.execute("SELECT 1 FROM vec_symbols LIMIT 0")
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_symbols'"
         ).fetchone()
@@ -274,46 +281,44 @@ def get_vec_dim(conn: sqlite3.Connection) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def upsert_embeddings_vec(
-    conn: sqlite3.Connection,
-    rows: list[tuple[int, int, str, list[float]]],
-) -> int:
-    """Insert or replace embeddings into the vec0 vector table.
+def symbols_not_in_search(conn: sqlite3.Connection, model: str, dim: int) -> list[int]:
+    """Return the ids of the symbols with a vector of *model* with *dim* numbers that ``vec_symbols`` does not hold.
 
-    Each row is ``(symbol_id, chunk_index, config_hash, embedding_vector)``.
-    Uses ``symbol_id * 1_000_000 + chunk_index`` as rowid for uniqueness.
-    Returns number of rows inserted.
-
-    Raises ``ValueError`` when *chunk_index* exceeds 999_999 — the rowid
-    encoding would collide across symbols at that threshold.
+    For all builds of the database, because one table serves them all.  A
+    vector of another model stays out: the query has the model of the config,
+    and the numbers of another model have another meaning.
     """
-    import json
+    return [row[0] for row in conn.execute(
+        f"""SELECT DISTINCT symbol_id FROM embeddings
+            WHERE model = ? AND length(embedding) = ? AND {VEC_ROWID} NOT IN (SELECT rowid FROM vec_symbols)
+            ORDER BY symbol_id""",  # noqa: S608 — fixed text only
+        (model, dim * 4),
+    )]
 
-    # Safety check — prevent silent rowid collisions at extreme chunk_index
-    _MAX_CHUNK = 999_999
-    for _, chunk_index, _, _ in rows:
-        if chunk_index > _MAX_CHUNK:
-            raise ValueError(
-                f"chunk_index {chunk_index} exceeds max safe value {_MAX_CHUNK} "
-                f"— rowid encoding would collide"
-            )
 
-    # Bulk DELETE + INSERT wrapped in a transaction — a crash between
-    # DELETE and INSERT would otherwise cause data loss.
-    with conn:
-        conn.executemany(
-            "DELETE FROM vec_symbols WHERE rowid = ?",
-            [(symbol_id * 1_000_000 + chunk_index,) for symbol_id, chunk_index, _, _ in rows],
+def copy_vectors_to_search(conn: sqlite3.Connection, symbol_ids: list[int]) -> None:
+    """Write each vector of *symbol_ids* in ``embeddings`` into ``vec_symbols``, in the transaction of the caller.
+
+    The copy runs in SQL: the two tables have the same format of a vector,
+    and a copy through Python took 20 times longer (measured with vectors of
+    4096 numbers).
+
+    WHY the delete first: vec0 has no ``INSERT OR REPLACE``, and a row of an
+    earlier symbol can have the same rowid, because SQLite gives the id of a
+    deleted symbol to a new one.
+    """
+    for start in range(0, len(symbol_ids), 500):
+        ids = symbol_ids[start:start + 500]
+        marks = ",".join("?" * len(ids))
+        rowids = conn.execute(f"SELECT {VEC_ROWID} FROM embeddings WHERE symbol_id IN ({marks})", ids).fetchall()  # noqa: S608 — placeholders only
+        conn.executemany("DELETE FROM vec_symbols WHERE rowid = ?", [(row[0],) for row in rowids])
+        conn.execute(
+            f"""INSERT INTO vec_symbols(rowid, embedding, config_hash, symbol_id, chunk_index)
+                SELECT e.symbol_id * 1000000 + e.chunk_index, e.embedding, s.config_hash, e.symbol_id, e.chunk_index
+                FROM embeddings e JOIN symbols s ON s.id = e.symbol_id
+                WHERE e.symbol_id IN ({marks})""",  # noqa: S608 — placeholders only
+            ids,
         )
-        conn.executemany(
-            "INSERT INTO vec_symbols(rowid, embedding, config_hash, symbol_id, chunk_index) "
-            "VALUES (?, ?, ?, ?, ?)",
-            [
-                (symbol_id * 1_000_000 + chunk_index, json.dumps(vec), config_hash, symbol_id, chunk_index)
-                for symbol_id, chunk_index, config_hash, vec in rows
-            ],
-        )
-    return len(rows)
 
 
 def search_similar_vec(
@@ -585,13 +590,14 @@ def _stash(conn: sqlite3.Connection, column: Literal["s.file_id", "s.id"], ids: 
 
 
 def take_stashed_embeddings(
-    conn: sqlite3.Connection, model: str, keys: set[StashKey],
+    conn: sqlite3.Connection, model: str, dim: int, keys: set[StashKey],
 ) -> dict[StashKey, list[tuple[int, bytes]]]:
     """Return the chunks ``[(chunk_index, blob)]`` of one donor for each key in the stash.
 
     Two donors with one key gave the same text, thus either one serves; the
     donor with the lowest id is taken, so the answer does not depend on the
-    order of the rows.  A donor serves only with each chunk from 0 to its
+    order of the rows.  Its vectors have *dim* numbers: an earlier model of
+    the same name can have given others.  A donor serves only with each chunk from 0 to its
     last one: a gap would give the symbol a vector set that no embedding
     step wrote.
     """
@@ -599,7 +605,7 @@ def take_stashed_embeddings(
         return {}
     return _whole_donors(conn, keys, """
         SELECT content_hash, is_project, donor_id, chunk_index, embedding
-        FROM embedding_stash WHERE model = ? AND content_hash IN ({marks})""", (model,))
+        FROM embedding_stash WHERE model = ? AND length(embedding) = ? AND content_hash IN ({marks})""", (model, dim * 4))
 
 
 def renew_embeddings(conn: sqlite3.Connection, since: str) -> None:
@@ -638,7 +644,7 @@ def _renewed_since(conn: sqlite3.Connection) -> str:
 
 
 def embeddings_of_equal_symbols(
-    conn: sqlite3.Connection, model: str, keys: set[StashKey],
+    conn: sqlite3.Connection, model: str, dim: int, keys: set[StashKey],
 ) -> dict[StashKey, list[tuple[int, bytes]]]:
     """Return the chunks ``[(chunk_index, blob)]`` of one stored symbol for each key, from any build of the database.
 
@@ -658,7 +664,8 @@ def embeddings_of_equal_symbols(
     return _whole_donors(conn, keys, """
         SELECT e.content_hash, s.is_project, e.symbol_id, e.chunk_index, e.embedding
         FROM embeddings e JOIN symbols s ON s.id = e.symbol_id
-        WHERE e.model = ? AND e.updated_at >= ? AND e.content_hash IN ({marks})""", (model, _renewed_since(conn)))
+        WHERE e.model = ? AND length(e.embedding) = ? AND e.updated_at >= ? AND e.content_hash IN ({marks})""",
+        (model, dim * 4, _renewed_since(conn)))
 
 
 def ensure_content_index(conn: sqlite3.Connection) -> None:
@@ -672,7 +679,7 @@ def ensure_content_index(conn: sqlite3.Connection) -> None:
 
 
 def _whole_donors(
-    conn: sqlite3.Connection, keys: set[StashKey], query: str, parameters: tuple[str, ...],
+    conn: sqlite3.Connection, keys: set[StashKey], query: str, parameters: tuple[str | int, ...],
 ) -> dict[StashKey, list[tuple[int, bytes]]]:
     """Return the chunks of the donor with the lowest id for each key, from the rows of *query*.
 
@@ -680,7 +687,7 @@ def _whole_donors(
     then the hashes at ``{marks}``, and it gives the hash, ``is_project``, the
     id of the donor, the chunk index and the vector.
     """
-    model = parameters[0]
+    model = str(parameters[0])
     hashes = sorted({content_hash for _, content_hash, _ in keys})
     # {key: {donor_id: [(chunk_index, blob)]}}
     by_key: dict[StashKey, dict[int, list[tuple[int, bytes]]]] = {}

@@ -20,6 +20,8 @@ from unittest import mock
 
 import pytest
 
+from tests._vectors import add_to_search
+
 CONFIG_HASH = "hash-deadbeef"
 QUERY_VEC = [1.0, 0.0, 0.0, 0.0]
 # Inserted in this order, thus the ids ascend from "far" to "near".  The
@@ -103,11 +105,11 @@ def test_knn_path_keeps_the_vector_order(populated_db, db_path):
 
 
 def _seed_vec0(conn: sqlite3.Connection) -> dict[str, int]:
-    from fw_context_mcp.indexer.db._embeddings import init_vec_table, upsert_embeddings_vec
+    from fw_context_mcp.indexer.db._embeddings import init_vec_table
 
     ids = _seed_symbols(conn)
     init_vec_table(conn, dim=len(QUERY_VEC), recreate=True)
-    upsert_embeddings_vec(conn, [(ids[name], 0, CONFIG_HASH, vec) for name, vec in SYMBOLS])
+    add_to_search(conn, [(ids[name], 0, CONFIG_HASH, vec) for name, vec in SYMBOLS])
     conn.commit()
     return ids
 

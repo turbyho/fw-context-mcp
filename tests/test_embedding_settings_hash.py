@@ -119,8 +119,6 @@ def test_a_chunk_longer_than_the_context_goes_in_smaller_chunks(populated_db, tm
 
     _run(conn, fake, tmpdir)
 
-    # The step can embed twice: the fake gives 8 dimensions, and the step
-    # restarts for a vec0 table of another dimension.
     assert fake.lengths and max(fake.lengths) <= 600
     assert _chunks_of_foo(conn) > 1
 

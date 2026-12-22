@@ -43,7 +43,8 @@ class _Embedder:
 
     def __init__(self, dim: int = 8, stop_after: int | None = None) -> None:
         self.texts: list[str] = []
-        self._dim = dim
+        self.dim: int | None = dim
+        self._numbers = dim
         self._stop_after = stop_after
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
@@ -51,7 +52,7 @@ class _Embedder:
             raise IndexTerminated("the test stops the run")
         self.texts += texts
         call = float(next(self._calls))
-        return [[call, *[1.0] * (self._dim - 1)] for _ in texts]
+        return [[call, *[1.0] * (self._numbers - 1)] for _ in texts]
 
 
 @pytest.fixture
@@ -73,11 +74,11 @@ def _add(conn: Connection, build: str, names: list[str], *, body: str = "{ }", i
         )
 
 
-def _embed(conn: Connection, build: str, tmpdir, embedder: _Embedder | None = None) -> list[str]:
+def _embed(conn: Connection, build: str, tmpdir, embedder: _Embedder | None = None, **kwargs) -> list[str]:
     """Run the step on *build*, and return the texts that the model got."""
     embedder = embedder or _Embedder()
     with mock.patch.object(_embedding, "get_embedder", return_value=embedder):
-        _embedding._build_embeddings(conn, build, None, tmpdir)
+        _embedding._build_embeddings(conn, build, None, tmpdir, **kwargs)
     return embedder.texts
 
 
@@ -101,9 +102,7 @@ def _dimension(conn: Connection, build: str) -> int | None:
 def test_a_new_build_takes_the_vectors_of_an_equal_one(conn, tmpdir):
     _add(conn, FIRST, ["a", "b"])
     _add(conn, SECOND, ["a", "b", "c"])
-    # A set: the first batch of a new database goes to the model twice, because
-    # the table of the search has a default dimension.
-    assert len(set(_embed(conn, FIRST, tmpdir))) == 2
+    assert len(_embed(conn, FIRST, tmpdir)) == 2
     [text] = _embed(conn, SECOND, tmpdir)
     assert "function c" in text
     first, second = _vectors(conn, FIRST), _vectors(conn, SECOND)
@@ -242,24 +241,6 @@ def test_a_first_run_that_stops_keeps_its_vectors(conn, tmpdir):
     assert _in_vec0(conn, FIRST) == stored
     assert len(_embed(conn, FIRST, tmpdir)) == 500 - stored
     assert _in_vec0(conn, FIRST) == 500
-
-
-def test_a_symbol_is_done_only_after_its_row_of_the_search(conn, tmpdir, monkeypatch):
-    """The hash in ``embeddings`` tells that a symbol is done, thus no hash is there when the write for the search stops."""
-    from fw_context_mcp.indexer import db
-
-    _add(conn, FIRST, ["a"])
-
-    def stop(*_args: object) -> int:
-        raise IndexTerminated("the test stops the run")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(db, "upsert_embeddings_vec", stop)
-        with pytest.raises(IndexTerminated):
-            _embed(conn, FIRST, tmpdir)
-    assert _vectors(conn, FIRST) == {}
-    assert len(_embed(conn, FIRST, tmpdir)) == 1
-    assert (len(_vectors(conn, FIRST)), _in_vec0(conn, FIRST)) == (1, 1)
 
 
 @pytest.mark.libclang

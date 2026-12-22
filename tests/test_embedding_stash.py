@@ -173,15 +173,15 @@ def test_two_texts_of_one_donor_id_keep_their_own_chunks(populated_db, tmpdir):
     _reparse(conn)  # makes the table
     with transaction(conn):
         clear_embedding_stash(conn)
-        for chunk, blob in enumerate((b"a", b"b", b"c")):
+        for chunk, blob in enumerate((b"aaaa", b"bbbb", b"cccc")):
             _stash_row(conn, "h1", 7, chunk, blob)
-        _stash_row(conn, "h2", 7, 0, b"new")
+        _stash_row(conn, "h2", 7, 0, b"new1")
 
-    found = take_stashed_embeddings(conn, "m", {("m", "h1", 1), ("m", "h2", 1)})
+    found = take_stashed_embeddings(conn, "m", 1, {("m", "h1", 1), ("m", "h2", 1)})
 
     assert found == {
-        ("m", "h1", 1): [(0, b"a"), (1, b"b"), (2, b"c")],
-        ("m", "h2", 1): [(0, b"new")],
+        ("m", "h1", 1): [(0, b"aaaa"), (1, b"bbbb"), (2, b"cccc")],
+        ("m", "h2", 1): [(0, b"new1")],
     }
 
 
@@ -192,13 +192,13 @@ def test_a_donor_with_a_gap_in_its_chunks_does_not_serve(populated_db, tmpdir):
     _reparse(conn)
     with transaction(conn):
         clear_embedding_stash(conn)
-        _stash_row(conn, "h1", 5, 0, b"a")
-        _stash_row(conn, "h1", 5, 2, b"c")
-        _stash_row(conn, "h1", 9, 0, b"x")
+        _stash_row(conn, "h1", 5, 0, b"aaaa")
+        _stash_row(conn, "h1", 5, 2, b"cccc")
+        _stash_row(conn, "h1", 9, 0, b"xxxx")
 
-    found = take_stashed_embeddings(conn, "m", {("m", "h1", 1)})
+    found = take_stashed_embeddings(conn, "m", 1, {("m", "h1", 1)})
 
-    assert found == {("m", "h1", 1): [(0, b"x")]}, "donor 5 has no chunk 1; donor 9 serves"
+    assert found == {("m", "h1", 1): [(0, b"xxxx")]}, "donor 5 has no chunk 1; donor 9 serves"
 
 
 def _seed_pass_symbol(conn: Connection, usr: str) -> None:

@@ -22,10 +22,10 @@ from fw_context_mcp.indexer.db import (
     init_vec_table,
     search_similar_vec,
     search_similar_vec_all,
-    upsert_embeddings_vec,
 )
 from fw_context_mcp.indexer.db._embeddings import VEC_KNN_MAX_K
 from tests._paging import NOTICE_KEYS, assert_whole_and_once
+from tests._vectors import add_to_search
 from tests.test_embedding_phase_order import CONFIG_HASH, QUERY_VEC, _FakeEmbedder, _seed_vec0
 
 
@@ -37,7 +37,7 @@ def db_path(populated_db, tmpdir) -> Path:
 def _fill_vectors(conn, count: int) -> None:
     """*count* vectors in the vec0 table, all close to QUERY_VEC."""
     init_vec_table(conn, dim=len(QUERY_VEC), recreate=True)
-    upsert_embeddings_vec(conn, [
+    add_to_search(conn, [
         (i + 1, 0, CONFIG_HASH, [1.0, 0.001 * (i % 97), 0.0, 0.0]) for i in range(count)
     ])
     conn.commit()
@@ -210,7 +210,7 @@ def test_the_boost_orders_within_its_window_of_the_raw_rank():
 
 def test_a_symbol_of_several_chunks_counts_once(populated_db):
     init_vec_table(populated_db, dim=len(QUERY_VEC), recreate=True)
-    upsert_embeddings_vec(populated_db, [
+    add_to_search(populated_db, [
         (1, 0, CONFIG_HASH, [1.0, 0.0, 0.0, 0.0]),
         (1, 1, CONFIG_HASH, [1.0, 0.1, 0.0, 0.0]),
         (2, 0, CONFIG_HASH, [1.0, 0.2, 0.0, 0.0]),
