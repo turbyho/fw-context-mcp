@@ -39,8 +39,7 @@ from ...config import load as load_config
 from ...config.settings import Config
 from ...indexer import _index_owner as index_owner
 from ...indexer import _run_marker
-from ...indexer.autobuild import AutobuildState, build_advice, build_missing_reason
-from ...indexer.autobuild import clear_problem as clear_build_problem
+from ...indexer.autobuild import AutobuildState, BuildProblem, build_advice, build_missing_reason, clear_missing_build
 from ...indexer.autobuild import project_state as project_autobuild_state
 from ...indexer.autobuild import read_problem as read_build_problem
 from ...indexer.build import checked_compile_commands, user_database
@@ -393,13 +392,9 @@ class _ProjectFacts:
     # Source files that no build covers, and what happens to them.
     new_sources: list[str]
     auto_state: AutobuildState
-    # The text of the marker of the last index run that stopped without an
-    # index, after the check below; "" without one.
-    build_problem: str
-    # True when that marker says that the build is missing: a missing
-    # database of a build is then the same fact, and the marker names it
-    # with the command of the run.
-    marker_build_missing: bool
+    # The marker of the last index run that failed, after the check below.
+    # It holds a text for the project, or for single builds.
+    problem: BuildProblem | None
     # The text of the file HEAD of the tree (`git_context.read_head`): a
     # branch, or the commit of a detached HEAD; "" without git.
     live_head: str
@@ -429,7 +424,7 @@ def _project_facts(conn, target: _IndexTarget) -> _ProjectFacts:
     if checked is None:
         # Both callers read a completed build first, thus only a reindex
         # that removed it in between gets here.  No build, no facts.
-        return _ProjectFacts([], AutobuildState.WILL_BUILD, "", False, "")
+        return _ProjectFacts([], AutobuildState.WILL_BUILD, None, "")
     db_dir = target.db_path.parent
     cc_path = Path(checked["compile_commands_path"])
     problem = read_build_problem(db_dir)
@@ -444,16 +439,15 @@ def _project_facts(conn, target: _IndexTarget) -> _ProjectFacts:
             # after this read.  The answer omits the text either way.
             try:
                 with index_run_lock(db_dir):
-                    clear_build_problem(db_dir)
+                    clear_missing_build(db_dir)
             except IndexRunLocked:
                 pass
-            problem = None
+            problem = BuildProblem(builds=problem.builds)
     new_sources = find_unindexed_sources(conn, checked["config_hash"], target.root, cc_path)
     return _ProjectFacts(
         new_sources=new_sources,
         auto_state=_autobuild_state(target.root, target.cfg, new_sources),
-        build_problem=problem.text if problem is not None else "",
-        marker_build_missing=problem is not None and problem.build_missing,
+        problem=problem,
         live_head=read_head(target.root),
     )
 
@@ -639,8 +633,8 @@ def _build_health(
     parse_errors = None if row_format_old else _parse_errors(conn, config_hash)
 
     # ── The build: what the last run found, and what is there now ──
-    # The marker is the text of the last index run that stopped without
-    # an index (``autobuild.record_problem``); each query tool answer
+    # The marker holds the text of the last index run that failed
+    # (``autobuild.read_problem``); each query tool answer about the build
     # carries it.  `_project_facts` reads it one time for the project.
     # The check of the build runs here too, because the status tool is
     # the first call of a session: a build that went away after the last
@@ -655,10 +649,10 @@ def _build_health(
     # missing build, and it gets the advice of one.
     checked_cc = checked_compile_commands(root, proj_cfg, Path(cfg["compile_commands_path"]))
     build_missing = build_missing_reason(checked_cc) if checked_cc is not None else ""
-    if facts.marker_build_missing:
+    if facts.problem is not None and facts.problem.build_missing:
         # The marker says the same, with the command of the run.
         build_missing = ""
-    build_problem = facts.build_problem
+    build_problem = facts.problem.text_for(cfg["variant"] or "", cfg["image"] or "") if facts.problem else ""
     new_sources, auto_state = facts.new_sources, facts.auto_state
 
     # A source file that the build system never saw has no translation
@@ -1645,6 +1639,10 @@ def get_project_status(
         declared_not_indexed (list[dict], optional — each
         variant that the config declares and the index does not hold:
         {variant, command}; no query reaches it until the command ran),
+        failed_not_indexed (list[dict], optional — each build that the
+        index does not hold because the last index run failed for it:
+        {variant, image (None: the build of the variant failed), reason};
+        tell the user the reason),
         bg_reindex_running (bool), reindex_progress (str or
         None — last log line when reindex is running), _warning (str,
         optional — when the manifest verification of a build is not
@@ -1700,13 +1698,14 @@ def _outdated_state(target: _IndexTarget, reason: str) -> dict:
     WHY the marker of a failed run comes first: some refusals of
     ``fw-context index`` (no build, a retired key of the config) stop the
     run before `open_db` adds the columns.  The marker names the repair, and
-    a plain run without it is refused again.  A run that is in progress or
+    a plain run without it is refused again.  A single build that failed
+    stops no run, thus its text does not come here.  A run that is in progress or
     scheduled wins over the marker, as in `index_state`.
     """
     problem = read_build_problem(target.db_path.parent)
-    failed = problem if problem is not None and not target.bg_running else None
-    reasons = [failed.text, reason] if failed else [reason]
-    message = failed.text if failed else reason
+    failed = problem.text if problem is not None and not target.bg_running else ""
+    reasons = [failed, reason] if failed else [reason]
+    message = failed or reason
     return _with_config_warnings({
         "project_id": target.project_id,
         "project_root": str(target.root),
@@ -1779,6 +1778,22 @@ def _index_state_of(target: _IndexTarget, fast: bool) -> dict:
             result["declared_not_indexed"] = [
                 {"variant": name, "command": f"fw-context index --build --variant {name}"} for name in missing
             ]
+        # A build that failed and that the index does not hold has no row
+        # above.  Not only the variants of the config: PlatformIO gives its
+        # environments to the index run, and a single image can fail.  Not
+        # during a run, which can repair it, as in the query answers.
+        failed = [
+            build for build in (facts.problem.builds if facts.problem and not target.bg_running else ())
+            if not any(build.is_build(row["variant"] or "", row["image"] or "") for row in builds)
+        ]
+        if failed:
+            result["failed_not_indexed"] = [
+                {"variant": build.variant, "image": build.image, "reason": build.text} for build in failed
+            ]
+            result["index_message"] += (
+                f" | The last index run failed for {', '.join(build.label for build in failed)}, "
+                "and the index does not hold it: tell the user the reason in failed_not_indexed."
+            )
         restart = next((health for health in healths if health["_restart_reason"]), None)
         return result, restart, get_db_schema_version(conn)
 

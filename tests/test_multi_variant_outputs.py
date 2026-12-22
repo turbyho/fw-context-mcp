@@ -218,13 +218,97 @@ def test_a_failed_sysbuild_variant_does_not_stop_the_others(monkeypatch, tmp_pat
         sysbuild=True,
         variants=[BuildVariant(name="broken", board="a"), BuildVariant(name="good", board="b")],
     )
-    index_mod._run_multi(
-        SimpleNamespace(build=True), SimpleNamespace(build=build), tmp_path, "pid",
+    args = SimpleNamespace(build=True)
+    exit_code = index_mod._run_multi(
+        args, SimpleNamespace(build=build), tmp_path, "pid",
         tmp_path / "index.db", "fake", {"vendor_paths": [], "project_paths": []},
     )
 
     assert seen == [("good", "app")]
     assert "error: variant 'broken':" in capsys.readouterr().err
+    assert exit_code == 1, "the command did not index each build that it was for"
+    assert args.failed_builds == [("broken", None)]
+
+
+def test_a_build_that_fails_to_index_fails_the_command(monkeypatch, tmp_path: Path, board_backend, capsys):
+    """The other builds get their index, and the exit code tells a CI and the daemon of the failed one."""
+    import fw_context_mcp.indexer.runner as runner_mod
+    from fw_context_mcp.cli import _index as index_mod
+
+    seen: list[str] = []
+
+    def _run(**kw) -> str:
+        if kw["variant"] == "alpha":
+            raise RuntimeError("no space left on device")
+        seen.append(kw["variant"])
+        return "0" * 64
+
+    monkeypatch.setattr(runner_mod, "run", _run)
+    build = BuildConfig(
+        system="fake", variants=[BuildVariant(name="alpha", board="a"), BuildVariant(name="beta", board="b")],
+    )
+    args = SimpleNamespace(build=True)
+
+    assert index_mod._run_multi(
+        args, SimpleNamespace(build=build), tmp_path, "pid", tmp_path / "index.db", "fake",
+        {"vendor_paths": [], "project_paths": []},
+    ) == 1
+    assert seen == ["beta"]
+    assert args.failed_builds == [("alpha", "")]
+    assert "indexing variant=alpha image=: no space left on device" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("options", "covered"), [
+    ({}, None),
+    ({"variant": "a"}, [("a", None), ("a", "app"), ("a", "boot")]),
+    ({"variants": "a, b"}, [("a", None), ("a", "app"), ("a", "boot"), ("b", "app")]),
+    ({"image": "app"}, [("a", None), ("a", "app"), ("b", "app")]),
+    ({"variant": "a", "exclude_image": ["boot"]}, [("a", None), ("a", "app")]),
+])
+def test_the_builds_that_a_run_is_for(options: dict, covered: list | None):
+    """A run changes the marker of a failed run only for these builds."""
+    from fw_context_mcp.cli._index import _run_covers
+    from fw_context_mcp.indexer.autobuild import FailedBuild
+
+    builds = [("a", None), ("a", "app"), ("a", "boot"), ("b", "app")]
+    covers = _run_covers(SimpleNamespace(**options))
+
+    if covered is None:
+        assert covers is None
+    else:
+        assert covers is not None
+        assert [build for build in builds if covers(FailedBuild(*build, "text"))] == covered
+
+
+def test_a_variant_that_does_not_build_is_no_failure_of_the_others(monkeypatch, tmp_path: Path, board_backend):
+    """The images of a variant without a build are not known, thus --image names an unknown image."""
+    from fw_context_mcp.cli import _index as index_mod
+
+    monkeypatch.setattr(index_mod, "_build_variants", lambda *a: [])
+    args = SimpleNamespace(build=True, variant="broken", image="app")
+
+    assert index_mod._run_multi(
+        args, SimpleNamespace(build=BuildConfig(system="fake", variants=[BuildVariant(name="broken", board="a")])),
+        tmp_path, "pid", tmp_path / "index.db", "fake", {"vendor_paths": [], "project_paths": []},
+    ) == 1
+    assert (args.failed_builds, args.indexed_a_build) == ([("broken", None)], False)
+
+
+def test_a_run_whose_only_variant_does_not_build_names_it(monkeypatch, tmp_path: Path, board_backend):
+    """``--variant broken``: the marker must not speak for the builds that the command was not for."""
+    from fw_context_mcp.cli import _index as index_mod
+
+    monkeypatch.setattr(index_mod, "_build_variants", lambda *a: [])
+    build = BuildConfig(
+        system="fake", variants=[BuildVariant(name="broken", board="a"), BuildVariant(name="good", board="b")],
+    )
+    args = SimpleNamespace(build=True, variant="broken")
+
+    assert index_mod._run_multi(
+        args, SimpleNamespace(build=build), tmp_path, "pid", tmp_path / "index.db", "fake",
+        {"vendor_paths": [], "project_paths": []},
+    ) == 1
+    assert args.failed_builds == [("broken", None)]
 
 
 def test_a_variant_without_a_build_gets_no_entry(tmp_path: Path, board_backend):
@@ -238,7 +322,7 @@ def test_a_variant_without_a_build_gets_no_entry(tmp_path: Path, board_backend):
     assert found == []
 
 
-def _run_without_build(monkeypatch, tmp_path: Path, background: bool, may_build: bool) -> list[str]:
+def _run_without_build(monkeypatch, tmp_path: Path, background: bool, may_build: bool, exit_code: int = 0) -> list[str]:
     """Run ``_run_multi`` without --build: alpha was built before, beta never was."""
     import fw_context_mcp.indexer.runner as runner_mod
     from fw_context_mcp.cli import _index as index_mod
@@ -251,10 +335,10 @@ def _run_without_build(monkeypatch, tmp_path: Path, background: bool, may_build:
         system="fake",
         variants=[BuildVariant(name="alpha", board="a"), BuildVariant(name="beta", board="b")],
     )
-    index_mod._run_multi(
+    assert index_mod._run_multi(
         SimpleNamespace(build=False, background=background), SimpleNamespace(build=build),
         tmp_path, "pid", tmp_path / "index.db", "fake", {"vendor_paths": [], "project_paths": []},
-    )
+    ) == exit_code
     return seen
 
 
@@ -267,7 +351,7 @@ def test_a_run_without_build_builds_the_variant_with_no_build(monkeypatch, tmp_p
 
 
 def test_a_background_run_builds_only_when_the_backend_may(monkeypatch, tmp_path: Path, board_backend, capsys):
-    seen = _run_without_build(monkeypatch, tmp_path, background=True, may_build=False)
+    seen = _run_without_build(monkeypatch, tmp_path, background=True, may_build=False, exit_code=1)
 
     assert seen == ["alpha"]
     assert "no build for variant 'beta'" in capsys.readouterr().err

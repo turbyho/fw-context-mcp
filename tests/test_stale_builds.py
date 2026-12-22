@@ -70,7 +70,7 @@ def _health(conn, root: Path, tmp_path: Path, image: str, run_state: str | None 
 
     target = _IndexTarget(root, Config(), "pid", tmp_path / "db" / "index.db", run_state)
     build = next(r for r in latest_builds(conn, "pid") if r["image"] == image)
-    facts = _ProjectFacts([], AutobuildState.WILL_BUILD, "", False, "")
+    facts = _ProjectFacts([], AutobuildState.WILL_BUILD, None, "")
     return _build_health(conn, target, build, fast=False, hash_cache={}, facts=facts)
 
 

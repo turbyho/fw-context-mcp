@@ -13,12 +13,14 @@ boundary that CLAUDE.md draws; ``indexer/`` sits below both.
 
 Two markers live next to the index database:
 
-* ``build_problem.json`` — why the last index run stopped without an index:
-  the build is not there, or the run failed.  Each query tool answer of
-  the project carries this text as a warning, and ``get_project_status``
-  names it as a reason.  A file and not a check per query: the check reads
-  compile_commands.json, and the index run already did it.  The next run
-  that ends well with the build there removes the file.
+* ``build_problem.json`` — why the last index run failed: a text for the
+  project (the build is not there, or the run stopped), and a text for
+  each build that failed while the run went on with the others.  The
+  query tool answers about the builds concerned carry the text as a
+  warning, and ``get_project_status`` names it as a reason.  A file and
+  not a check per query: the check reads compile_commands.json, and the
+  index run already did it.  The next run of a build that ends well
+  removes its text (``record_run``).
 * ``excluded_sources.json`` — files that a build ran for and still did not
   cover.  The build system does not want them, thus reporting them again
   only tells the caller to run a command that changes nothing.
@@ -33,7 +35,8 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
 
@@ -44,16 +47,52 @@ EXCLUDED_MARKER = "excluded_sources.json"
 
 
 @dataclass(frozen=True)
-class BuildProblem:
-    """The content of the problem marker."""
+class FailedBuild:
+    """A build that failed in an index run that went on with the other builds."""
+
+    variant: str
+
+    image: str | None
+    """None for a variant whose build failed: its images are then not known."""
 
     text: str
     """The sentence for the caller; it names the command that repairs it."""
 
-    build_missing: bool
+    @property
+    def label(self) -> str:
+        """``variant/image`` for a text for the user."""
+        return "/".join(part for part in (self.variant, self.image) if part) or "(no name)"
+
+    def is_build(self, variant: str, image: str) -> bool:
+        """True when *variant* and *image* name this build, or an image of this variant."""
+        return variant == self.variant and self.image in (None, image)
+
+
+@dataclass(frozen=True)
+class BuildProblem:
+    """The content of the problem marker."""
+
+    text: str = ""
+    """The sentence about the project; it names the command that repairs it.
+    Empty when only single builds failed."""
+
+    build_missing: bool = False
     """True when the run stopped because the build is not there.  A reader
-    that finds the build there again knows that the text is out of date;
+    that finds the build there again knows that ``text`` is out of date;
     the text of a failed run stays true until a run ends well."""
+
+    builds: tuple[FailedBuild, ...] = ()
+    """The builds that failed.  WHY apart from the project: one variant that
+    does not build made the answers about each other build look old."""
+
+    def text_for(self, variant: str, image: str) -> str:
+        """Return the text that the answers about one build must carry, or "" for a build that did not fail."""
+        return self.text or next((build.text for build in self.builds if build.is_build(variant, image)), "")
+
+    @property
+    def whole_text(self) -> str:
+        """Everything that the marker says, for an answer whose build is not known."""
+        return self.text or " ".join(build.text for build in self.builds)
 
 
 class AutobuildState(Enum):
@@ -71,27 +110,60 @@ class AutobuildState(Enum):
 
 
 def record_problem(db_dir: Path, text: str, *, build_missing: bool = False) -> None:
-    """Remember why the last index run stopped, for each MCP answer.
+    """Remember why the last index run stopped, for the MCP answers about each build.
 
-    A marker that cannot be written costs the warning, never the run, thus
-    the error goes to the debug log only.
+    The texts of single builds stay below it: they are true again when the
+    problem of the project is repaired.
     """
-    try:
-        db_dir.mkdir(parents=True, exist_ok=True)
-        (db_dir / PROBLEM_MARKER).write_text(
-            json.dumps({"text": text, "build_missing": build_missing}, indent=2),
-            encoding="utf-8",
-        )
-    except OSError:
-        log.debug("could not write the build problem marker", exc_info=True)
+    _write(db_dir, BuildProblem(text, build_missing, (read_problem(db_dir) or BuildProblem()).builds))
+
+
+def record_run(
+    db_dir: Path, failed: Sequence[FailedBuild], covers: Callable[[FailedBuild], bool] | None, *, indexed: bool,
+) -> None:
+    """Remember the result of an index run that went through its builds: *failed*, and the others ended well.
+
+    *indexed* is True when the run indexed a build.  The text about the
+    project is then out of date: what stopped the earlier run did not stop
+    this one.
+
+    *covers* tells if the run was for a build, and None is a run for all
+    builds.  A run for some builds (``--variant``, ``--image``) says nothing
+    about the others, thus their texts stay.
+    """
+    before = read_problem(db_dir) or BuildProblem()
+    kept = tuple(build for build in before.builds if not covers(build)) if covers is not None else ()
+    project = BuildProblem() if indexed else before
+    _write(db_dir, BuildProblem(project.text, project.build_missing, (*kept, *failed)))
+
+
+def clear_missing_build(db_dir: Path) -> None:
+    """Drop the text about a build that is there again; the texts of single builds stay."""
+    _write(db_dir, BuildProblem(builds=(read_problem(db_dir) or BuildProblem()).builds))
 
 
 def clear_problem(db_dir: Path) -> None:
-    """Drop the marker after an index run that ended well."""
+    """Remove the marker with all its texts (``reset_index``)."""
     try:
         (db_dir / PROBLEM_MARKER).unlink(missing_ok=True)
     except OSError:
         log.debug("could not remove the build problem marker", exc_info=True)
+
+
+def _write(db_dir: Path, problem: BuildProblem) -> None:
+    """Write the marker, or remove it when it says nothing.
+
+    A marker that cannot be written costs the warning, never the run, thus
+    the error goes to the debug log only.
+    """
+    if not problem.whole_text:
+        clear_problem(db_dir)
+        return
+    try:
+        db_dir.mkdir(parents=True, exist_ok=True)
+        (db_dir / PROBLEM_MARKER).write_text(json.dumps(asdict(problem), indent=2), encoding="utf-8")
+    except OSError:
+        log.debug("could not write the build problem marker", exc_info=True)
 
 
 def read_problem(db_dir: Path) -> BuildProblem | None:
@@ -103,9 +175,24 @@ def read_problem(db_dir: Path) -> BuildProblem | None:
         # damaged marker reads as no marker; the next index run writes or
         # removes it again.
         return None
-    if not isinstance(data, dict) or not isinstance(data.get("text"), str) or not data["text"].strip():
+    if not isinstance(data, dict):
         return None
-    return BuildProblem(text=data["text"].strip(), build_missing=data.get("build_missing") is True)
+    text = data.get("text")
+    builds = data.get("builds")
+    problem = BuildProblem(
+        text.strip() if isinstance(text, str) else "",
+        data.get("build_missing") is True,
+        tuple(build for entry in builds if (build := _failed_build(entry))) if isinstance(builds, list) else (),
+    )
+    return problem if problem.whole_text else None
+
+
+def _failed_build(entry: object) -> FailedBuild | None:
+    """Return the build of one entry of the marker, or None for a damaged entry."""
+    match entry:
+        case {"variant": str(variant), "image": str() | None as image, "text": str(text)} if text.strip():
+            return FailedBuild(variant, image, text.strip())
+    return None
 
 
 def state(builder_cls, build_cfg) -> AutobuildState:

@@ -128,10 +128,12 @@ automatic build.
 When a run stops without an index (the build is not there, or the run
 failed), fw-context writes the reason to `build_problem.json` next to the
 index. Each answer of a query tool of the project gives the state
-`"failed"` with that text (see [The state of the index](#the-state-of-the-index)).
+`"failed"` with that text. When a run of several builds went on after a
+build that failed, the file has a text for each failed build, and only the
+answers about these builds give the state (see [The state of the index](#the-state-of-the-index)).
 `get_project_status` gives it as a reason, with the status
-`reindex_needed`. The next run that ends well with the build there removes
-the file. `get_project_status` removes a reason that said the build is not
+`reindex_needed`. The next run that indexes a build removes the text about
+the project, and a run removes the texts of the builds that it indexed. `get_project_status` removes a reason that said the build is not
 there when it finds the build again. A failed automatic build is not
 paused: the next background run builds again.
 
@@ -250,6 +252,9 @@ For a multi-variant project, `fw-context index --build` builds and indexes
 every variant. Use `--variant`, `--variants`, `--image`, or
 `--exclude-image` to narrow the run. See
 [Build Configuration → Multi-project and multi-image builds](build.md).
+
+A build that fails does not stop the other builds. The command then
+returns exit code 1, and stderr names each build that failed.
 
 **Generating `compile_commands.json`:**
 
@@ -3261,6 +3266,11 @@ a variant that the index does not hold. Each entry is `{variant,
 command}`, and `command` is `fw-context index --build --variant <name>`.
 No query reaches such a variant until you run the command.
 
+**`failed_not_indexed`** is present when the last index run failed for a
+build that the index does not hold. Each entry is `{variant, image,
+reason}`. `image` is `null` when the build of the variant failed, because
+its images are then not known. `index_message` names these builds too.
+
 **One build or several builds.** A project of one build also gets the
 fields of that build at the top level: `status`, `reindex_state`,
 `reindex_needed`, `reindex_reasons`, `stale`, `indexed_at`,
@@ -3302,7 +3312,8 @@ command.
 **`reindex_reasons`** names each cause of `"reindex_needed"`:
 
 - The last index run failed. The reason is the text that this run wrote,
-  and it names the command that repairs the cause.
+  and it names the command that repairs the cause. A build that did not
+  fail does not have this reason.
 - The build is not there, for example after you removed the build
   output. The reason names the command: `fw-context index --build`, or,
   when fw-context cannot run the build of the project, a build outside of

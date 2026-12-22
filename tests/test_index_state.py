@@ -252,6 +252,39 @@ class TestTheQueryAnswer:
         assert answer[0]["index_state"] == "not_scheduled"
         assert "Call get_project_status" in answer[0]["warning"]
 
+    def test_a_failed_build_is_no_state_of_another_build(self, tmp_path):
+        """One variant that does not build gave each answer of the project the state "failed"."""
+        from fw_context_mcp.indexer.autobuild import FailedBuild, record_run
+
+        root, db_dir = _project(tmp_path)
+        record_run(db_dir, [FailedBuild("b", None, "The last index run failed for b.")], None, indexed=True)
+        kw = {"project_root": str(root)}
+
+        assert annotate_index_state({"name": "f"}, {**kw, "variant": "a"}) == {"name": "f"}
+        answer = annotate_index_state({"name": "f"}, {**kw, "variant": "b"})
+        assert (answer["index_state"], answer["build_warning"]) == ("failed", "The last index run failed for b.")
+
+        answer = annotate_index_state({"name": "f", "stale": True}, {**kw, "variant": "a"})
+        assert answer["index_state"] == "not_scheduled", "another reason of the build is not the failed run"
+
+    def test_the_only_build_needs_no_arguments(self, tmp_path):
+        """The marker names the variant, and the query of a project of one build does not have to."""
+        from fw_context_mcp.indexer.autobuild import FailedBuild, record_run
+
+        root, db_dir = _project(tmp_path, [("h-a", "a", "")])
+        record_run(db_dir, [FailedBuild("a", None, "The last index run failed for a.")], None, indexed=True)
+
+        assert annotate_index_state({"name": "f"}, {"project_root": str(root)})["index_state"] == "failed"
+
+    def test_a_query_of_a_build_that_never_was_indexed_gets_the_text(self, tmp_path):
+        from fw_context_mcp.indexer.autobuild import FailedBuild, record_run
+
+        root, db_dir = _project(tmp_path)
+        record_run(db_dir, [FailedBuild("c", None, "The last index run failed for c.")], None, indexed=True)
+
+        answer = annotate_index_state({"error": "no such build"}, {"project_root": str(root), "variant": "c"})
+        assert answer == {"error": "no such build", "build_warning": "The last index run failed for c."}
+
     def test_a_run_wins_over_a_failed_run(self, tmp_path):
         from fw_context_mcp.indexer.autobuild import record_problem
 

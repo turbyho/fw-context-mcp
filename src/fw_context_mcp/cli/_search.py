@@ -190,5 +190,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 print(f"      {reason}")
     for missing in state.get("declared_not_indexed") or []:
         print(f"  {missing['variant']}  not indexed — run '{missing['command']}'")
+    for failed in state.get("failed_not_indexed") or []:
+        print(f"  {build_label(failed) or '(no name)'}  {failed['reason']}")
     return 0
 

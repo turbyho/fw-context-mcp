@@ -29,7 +29,7 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -168,17 +168,21 @@ def _refuse_without_build(
             "IDE), then run 'fw-context index'.")
 
 
-def _run_failed_text(failure: str, bg: bool, db_dir: Path) -> str:
+def _run_failed_text(failure: str, bg: bool, db_dir: Path, build: str = "") -> str:
     """Give the text that the MCP answers carry after a failed index run.
 
     *failure* is ``"exit code N"``, or the type and text of the exception
     that stopped the run.  The text names where the full error is: each
     failed step prints its own error, and the run does not collect them.  A
     background run is a run of the daemon, which writes its output to
-    ``reindex.log`` (``daemon._run_index_async``).
+    ``reindex.log`` (``daemon._run_index_async``).  *build* names one build
+    that failed in a run that went on with the others.
     """
     where = (f"Its output is in {db_dir / 'reindex.log'}." if bg
              else "Its error is in the output of 'fw-context index'.")
+    if build:
+        return (f"The last index run failed for the build {build} ({failure}), thus the index has no "
+                f"new data of this build. {where} Repair the cause, then run 'fw-context index'.")
     return (f"The last index run failed ({failure}), thus the index holds the data "
             f"of an earlier run. {where} Repair the cause, then run 'fw-context index'.")
 
@@ -452,6 +456,35 @@ def _database_after_checkout(database: Path, project_root: Path) -> bool:
         return database.stat().st_mtime > head.lstat().st_mtime
     except OSError:
         return False
+
+
+def _note_failed_builds(args: argparse.Namespace, builds: list[tuple[str, str | None]], *, indexed: bool) -> None:
+    """Remember the builds that failed while the run went on, for the marker of the failed run (``_index_owned``).
+
+    Each is ``(variant, image)``; the image is None for a variant whose
+    build failed.  An empty list: the failure is one of the whole run.
+    *indexed* tells if the run indexed another build.
+    """
+    args.failed_builds = builds
+    args.indexed_a_build = indexed
+
+
+def _run_covers(args: argparse.Namespace) -> Callable[[autobuild.FailedBuild], bool] | None:
+    """Return the function that tells if this run is for a build, or None for a run for all builds."""
+    if not _is_narrowed(args):
+        return None
+    names = _requested_variants(args)
+    image = getattr(args, "image", None)
+    excluded = set(getattr(args, "exclude_image", None) or [])
+
+    def covers(build: autobuild.FailedBuild) -> bool:
+        if names is not None and build.variant not in names:
+            return False
+        # A variant whose build failed has no image: a run for one image of
+        # it needs the build of the variant, thus that run decides.
+        return build.image is None or (build.image not in excluded and image in (None, build.image))
+
+    return covers
 
 
 def _note_build(args: argparse.Namespace) -> None:
@@ -952,15 +985,20 @@ def _post_index_optimize(
         _gconn.close()
 
 
+def _requested_variants(args: argparse.Namespace) -> set[str] | None:
+    """Return the names of --variant or --variants, or None without them."""
+    if getattr(args, "variant", None):
+        return {args.variant}
+    if getattr(args, "variants", None):
+        return {name.strip() for name in args.variants.split(",") if name.strip()}
+    return None
+
+
 def _select_variants(variants: list, args: argparse.Namespace) -> list:
     """Return the variants selected by --variant/--variants CLI filters."""
     if not variants:
         return []
-    requested: set[str] | None = None
-    if getattr(args, "variant", None):
-        requested = {args.variant}
-    elif getattr(args, "variants", None):
-        requested = {v.strip() for v in args.variants.split(",") if v.strip()}
+    requested = _requested_variants(args)
     if requested is None:
         return list(variants)
     selected = [v for v in variants if v.name in requested]
@@ -1109,6 +1147,11 @@ def _build_variants(project_root: Path, build_cfg, builder, variants: list) -> l
             except RuntimeError as exc:
                 print(f"error: variant '{multi_variant.name}': {exc}", file=sys.stderr)
                 continue
+            if not built:
+                print(
+                    f"error: variant '{multi_variant.name}': the build made no compile_commands.json",
+                    file=sys.stderr,
+                )
             for variant, image, path in built:
                 v = _find_variant(variants, variant)
                 board = _effective_board(build_cfg, v, image) if v else ""
@@ -1151,6 +1194,11 @@ def _run_multi(
     ``build()``), indexes each (variant, image) with deferred FTS/cleanup,
     then runs the FTS rebuild and per-(variant, image) retention once at the
     end (§5.8).  A failure in one build does not abort the others.
+
+    The exit code is 1 when a selected variant of the config has no build, or
+    when a build did not index: the command did not do all of its work, and a CI and the
+    daemon read only the exit code.  ``args.failed_builds`` names these
+    builds, thus the MCP answers about the other builds get no warning.
     """
     from ..indexer._postprocess import cleanup_old_builds_multi, cleanup_retired_builds
     from ..indexer.build_layout import InvalidVariantName, check_variant_names
@@ -1207,6 +1255,12 @@ def _run_multi(
             built = _build_variants(project_root, build_cfg, builder, missing)
             built_pairs.update((name, image) for name, image, _, _ in built)
             cc_list += built
+
+    # Before the filter of the images: a variant without the selected image
+    # did not fail.  Each variant here has its error line already.
+    with_build = {name for name, _, _, _ in cc_list}
+    failed_builds: list[tuple[str, str | None]] = [(v.name, None) for v in variants if v.name not in with_build]
+    _note_failed_builds(args, failed_builds, indexed=False)
 
     unknown = _unknown_images(cc_list, args)
     if unknown:
@@ -1268,6 +1322,7 @@ def _run_multi(
         except Exception as exc:  # noqa: BLE001 — best-effort per-build
             print(f"error: indexing variant={variant_name} image={image}: {exc}", file=sys.stderr)
             failed_variants.add(variant_name)
+            failed_builds.append((variant_name, image))
             continue
         touched_pairs.append((variant_name, image))
         print(f"Indexed variant={variant_name} image={image} config_hash={ch[:16]}…")
@@ -1317,10 +1372,14 @@ def _run_multi(
             "rebuild — reindex with --force",
             file=sys.stderr,
         )
+        # One full-text index serves all builds, thus the failure is not
+        # one of the builds that failed before.
+        _note_failed_builds(args, [], indexed=False)
         return 1
 
     _post_index_optimize(db_path, project_root, project_id, system, args)
-    return 0
+    _note_failed_builds(args, failed_builds, indexed=bool(touched_pairs))
+    return 1 if failed_builds else 0
 
 
 def _layered_paths(base: list[str], variant_extra: list[str]) -> list[str]:
@@ -1768,8 +1827,14 @@ def _index_owned(
     # Again after a run that ended well: the builds of this run replaced the
     # builds that read an old copy, thus that copy goes now.  A run that
     # fails leaves the old index, and the old index reads the old copies.
+    failed_builds = getattr(args, "failed_builds", []) if exit_code == 1 else []
+    indexed_a_build = exit_code == 0 or (bool(failed_builds) and args.indexed_a_build)
     if exit_code == 0:
         _clean_obsolete(args, project_root, keys=False)
+    # Also after a run in which single builds failed: the others got their
+    # analysis.  With a variant that never builds, the command otherwise
+    # never ended, and the next --force-llm took the analyses of this one.
+    if indexed_a_build:
         if force_llm and not force_llm_marker.finish(db_path.parent):
             print("warning: --force-llm did not reach each symbol (see the log); "
                   "run it again to continue", file=sys.stderr)
@@ -1781,26 +1846,32 @@ def _index_owned(
         # that another run took over, or that a SIGTERM stopped, did not
         # fail: the run that follows decides.
         if exit_code not in (EXIT_SUPERSEDED, EXIT_TERMINATED):
-            autobuild.record_problem(
-                db_path.parent, _run_failed_text(f"exit code {exit_code}", bg, db_path.parent)
-            )
+            failure = f"exit code {exit_code}"
+            if failed_builds:
+                autobuild.record_run(db_path.parent, [
+                    autobuild.FailedBuild(variant, image, _run_failed_text(
+                        failure, bg, db_path.parent, _pair_names([(variant, image or "")]),
+                    ))
+                    for variant, image in failed_builds
+                ], _run_covers(args), indexed=indexed_a_build)
+            else:
+                autobuild.record_problem(db_path.parent, _run_failed_text(failure, bg, db_path.parent))
         return exit_code
 
     outside.index_done = True
 
     # The run ended well, but the check is done again and not taken from
     # its start: another run can refuse, and write its marker, while this
-    # one runs, and the build can go away meanwhile.  A plain clear would
-    # then remove a true warning.  The file of the index is read again,
+    # one runs, and the build can go away meanwhile.  The result of this
+    # run alone would then remove a true warning.  The file of the index is read again,
     # because this run wrote it.
     refusal = "" if explicit_cc else _refuse_without_build(
         project_root, cfg, detected_system, _indexed_compile_commands(project_root, db_path),
         at_the_end=True,
     )
+    autobuild.record_run(db_path.parent, [], _run_covers(args), indexed=True)
     if refusal:
         autobuild.record_problem(db_path.parent, refusal, build_missing=True)
-    else:
-        autobuild.clear_problem(db_path.parent)
 
     if not multi and getattr(args, "build", False):
         _record_still_uncovered(project_root, db_path, cfg)
@@ -1913,7 +1984,7 @@ def _run_single(
         except IndexStopped:
             raise
         except Exception as exc:  # noqa: BLE001 — one image of several, as in _run_multi
-            if len(selected) == 1:
+            if len(images) == 1:
                 raise
             # The images are separate programs: a failure in the bootloader
             # must not keep the application out of the index.
@@ -1944,6 +2015,7 @@ def _run_single(
             print(f"Removed the builds that the project no longer makes: {_pair_names(retired)}")
 
     _post_index_optimize(db_path, project_root, project_id, detected_system, args)
+    _note_failed_builds(args, [("", image) for image in failed], indexed=len(failed) < len(selected))
     return 1 if failed else 0
 
 

@@ -9,8 +9,8 @@ gets one of these states:
 - ``"reindexing"``: the index is not current, and an index run is active.
 - ``"pending"``: the index is not current, and the daemon has work that
   it did not start or complete.
-- ``"failed"``: the index is not current, and the last index run stopped
-  without an index (``autobuild.read_problem``).
+- ``"failed"``: the index is not current, and the last index run failed
+  for the project or for this build (``autobuild.read_problem``).
 - ``"not_scheduled"``: the index is not current, and nothing updates it.
 
 The status tools do the full check of a build.  A query does only the
@@ -36,6 +36,10 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ...indexer.autobuild import BuildProblem
 
 log = logging.getLogger(__name__)
 
@@ -59,7 +63,7 @@ def index_state(behind: bool, *, run_state: str | None, failed: bool) -> str | N
     *behind* is True when the index of the build is not current.
     *run_state* is the state of the project from
     ``background.read_reindex_state``.  *failed* is True when the last
-    index run stopped without an index.  See the module docstring for the
+    index run failed for this build.  See the module docstring for the
     order.
     """
     if not behind:
@@ -268,23 +272,20 @@ def _annotate(result, kw: dict, root: Path, db_path: Path):
     problem = read_problem(db_path.parent)
     run_state = read_reindex_state(root)
     facts = answer_facts(result)
-    known = list(facts.reasons)
-    if problem is not None:
-        known.append("the last index run failed")
     found = _build_reasons(
-        db_path, root, kw.get("variant") or "", kw.get("image") or "",
+        db_path, root, kw.get("variant") or "", kw.get("image") or "", problem=problem,
         # Only to tell whether a run concerns this build: a reason that is
         # known already answers that.
-        count_files=run_state in RUN_STATES and not known,
+        count_files=run_state in RUN_STATES and not facts.reasons,
     )
     if found is None:
         # A run wins over "failed" here too: the text names the command of
         # the failed run, and the run in progress does that work.
         if problem is None or run_state in RUN_STATES:
             return result
-        return _with_failed_text(result, problem.text)
-    reasons = found.reasons + known
-    state = index_state(bool(reasons), run_state=run_state, failed=problem is not None)
+        return _with_failed_text(result, problem.whole_text)
+    reasons = found.reasons + facts.reasons + (["the last index run failed"] if found.failed_text else [])
+    state = index_state(bool(reasons), run_state=run_state, failed=bool(found.failed_text))
     if state is None:
         return result
     action = PLAIN_ACTION
@@ -298,14 +299,14 @@ def _annotate(result, kw: dict, root: Path, db_path: Path):
         # index" (the reason names the action).
         action = MACRO_NO_ANSWER_ACTION
     advice = index_state_advice(
-        state, reasons, problem_text=problem.text if problem is not None else "", action=action,
+        state, reasons, problem_text=found.failed_text, action=action,
     )
     if isinstance(result, list):
         return [{"warning": advice, "index_state": state}, *result]
     if isinstance(result, dict):
         annotated = {**result, "index_state": state, "index_warning": advice}
-        if state == "failed" and problem is not None:
-            annotated["build_warning"] = problem.text
+        if state == "failed":
+            annotated["build_warning"] = found.failed_text
         return annotated
     return result
 
@@ -332,16 +333,20 @@ class _BuildReasons:
     checkout_moved: bool
     #: The reason of the marker of the run in the state no answer (or "").
     no_answer: str
+    #: The text of the last index run when it failed for this build, or "".
+    #: Not in ``reasons``: the caller puts it after the reasons of the answer.
+    failed_text: str
 
 
 def _build_reasons(
-    db_path: Path, root: Path, variant: str, image: str, *, count_files: bool,
+    db_path: Path, root: Path, variant: str, image: str, *, problem: BuildProblem | None, count_files: bool,
 ) -> _BuildReasons | None:
     """Return the reasons why the index of the build of the query is not current.
 
     The result is None when the arguments name no build: the handler then
-    gave the refusal.  *count_files* adds the count of the changed files of
-    the build.
+    gave the refusal.  *problem* is the marker of a failed run, which can be
+    about another build.  *count_files* adds the count of the changed files
+    of the build.
     """
     from ...config import load as load_config
     from ...indexer._run_marker import read_state
@@ -395,10 +400,13 @@ def _build_reasons(
         moved = checkout_reason(row, live_head, root)
         if moved:
             reasons.append(moved)
-        if count_files and not reasons:
+        # The names of the row, and not the arguments of the query: a query
+        # of a project of one build does not have to name its variant.
+        failed_text = problem.text_for(row["variant"] or "", row["image"] or "") if problem is not None else ""
+        if count_files and not reasons and not failed_text:
             modified = _count_modified_files(conn, config_hash, root, use_cache=False)
             if modified:
                 reasons.append(f"{modified} file(s) changed after the last index run")
-        return _BuildReasons(reasons, bool(moved), no_answer)
+        return _BuildReasons(reasons, bool(moved), no_answer, failed_text)
 
     return get_executor(db_path).execute_sync(_query, "")

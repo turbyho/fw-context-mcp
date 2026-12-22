@@ -344,11 +344,23 @@ class TestRunSingle:
             indexed.append(image)
             return "h" * 16
 
-        code = self._run(tmp_path, monkeypatch, self._args(), run_fn)
+        args = self._args()
+        code = self._run(tmp_path, monkeypatch, args, run_fn)
 
         assert indexed == [APP]
         assert code == 1
+        assert args.failed_builds == [("", "bootloader")], "the answers about the application get no warning"
         assert "image=bootloader" in capsys.readouterr().err
+
+    def test_a_failed_image_of_a_run_for_it_is_no_failure_of_the_application(self, tmp_path, monkeypatch):
+        """The run raised the error, and each build of the project got the state "failed"."""
+        def run_fn(*, image="", **kwargs):
+            raise ValueError("parse failure")
+
+        args = self._args(image="bootloader")
+
+        assert self._run(tmp_path, monkeypatch, args, run_fn) == 1
+        assert (args.failed_builds, args.indexed_a_build) == ([("", "bootloader")], False)
 
     def test_a_failed_image_retires_no_build(self, tmp_path, monkeypatch):
         """The build from before the images can be the only complete one."""

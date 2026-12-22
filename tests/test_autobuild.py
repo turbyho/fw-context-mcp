@@ -18,15 +18,21 @@ repairs the build when the answers say so.
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
+
+import pytest
 
 from fw_context_mcp.indexer.autobuild import (
     PROBLEM_MARKER,
     BuildProblem,
+    FailedBuild,
+    clear_missing_build,
     clear_problem,
     read_problem,
     record_problem,
+    record_run,
 )
 from fw_context_mcp.indexer.build import BuildVariant
 
@@ -43,6 +49,64 @@ class TestProblemMarker:
         assert read_problem(tmp_path) == BuildProblem(
             text="the build directory /x does not exist.", build_missing=True
         )
+
+    A, B_BOOT = FailedBuild("a", None, "a failed"), FailedBuild("b", "boot", "b/boot failed")
+
+    def test_a_text_is_for_the_builds_that_failed(self, tmp_path: Path):
+        record_run(tmp_path, [self.A, self.B_BOOT], None, indexed=True)
+        problem = read_problem(tmp_path)
+
+        assert problem == BuildProblem(builds=(self.A, self.B_BOOT))
+        builds = [("a", ""), ("a", "app"), ("b", "boot"), ("b", "app"), ("c", "")]
+        assert [problem.text_for(*build) for build in builds] == ["a failed", "a failed", "b/boot failed", "", ""]
+        assert problem.whole_text == "a failed b/boot failed"
+
+    def test_a_problem_of_the_project_is_for_each_build(self, tmp_path: Path):
+        record_run(tmp_path, [self.A], None, indexed=True)
+        record_problem(tmp_path, "the run stopped")
+        problem = read_problem(tmp_path)
+
+        assert problem is not None
+        assert (problem.text_for("a", ""), problem.text_for("c", "")) == ("the run stopped", "the run stopped")
+
+    @pytest.mark.parametrize(("covered", "failed", "left"), [
+        ("c", [], (A, B_BOOT)),
+        ("a", [], (B_BOOT,)),
+        ("c", [FailedBuild("c", "", "c failed")], (A, B_BOOT, FailedBuild("c", "", "c failed"))),
+        ("a", [FailedBuild("a", "", "a failed again")], (B_BOOT, FailedBuild("a", "", "a failed again"))),
+        (None, [], None),
+        (None, [A], (A,)),
+    ])
+    def test_a_run_changes_only_the_texts_of_its_builds(self, tmp_path: Path, covered, failed, left):
+        """``--variant good`` removed the text of the variant that does not build."""
+        record_run(tmp_path, [self.A, self.B_BOOT], None, indexed=True)
+        record_run(tmp_path, failed, None if covered is None else lambda build: build.variant == covered, indexed=True)
+        problem = read_problem(tmp_path)
+
+        assert (problem.builds if problem is not None else None) == left
+
+    @pytest.mark.parametrize("indexed", [True, False])
+    def test_the_problem_of_the_project_goes_with_the_first_build_that_is_indexed(self, tmp_path: Path, indexed: bool):
+        """What stopped the earlier run did not stop this one.  A run that indexed nothing proves nothing."""
+        record_problem(tmp_path, "the run stopped")
+        record_run(tmp_path, [self.A], lambda build: build.variant == "a", indexed=indexed)
+        problem = read_problem(tmp_path)
+
+        assert problem is not None and problem.builds == (self.A,)
+        assert problem.text_for("c", "") == ("" if indexed else "the run stopped")
+
+    def test_a_build_that_is_there_again_leaves_the_failed_builds(self, tmp_path: Path):
+        record_run(tmp_path, [self.A], None, indexed=True)
+        record_problem(tmp_path, "the build is gone", build_missing=True)
+        clear_missing_build(tmp_path)
+
+        assert read_problem(tmp_path) == BuildProblem(builds=(self.A,))
+
+    @pytest.mark.parametrize("builds", ["a", [["a", None]], [{"variant": "a"}], [{"variant": 1, "image": None, "text": "t"}]])
+    def test_damaged_builds_do_not_hide_the_text(self, tmp_path: Path, builds: object):
+        (tmp_path / PROBLEM_MARKER).write_text(json.dumps({"text": "text", "builds": builds}), encoding="utf-8")
+
+        assert read_problem(tmp_path) == BuildProblem("text")
 
     def test_a_failed_run_is_not_a_missing_build(self, tmp_path: Path):
         """Only a missing build can go out of date when the build comes back."""
@@ -305,13 +369,17 @@ class TestTheProblemOfAMultiRun:
     def _run(
         monkeypatch, tmp_path: Path, multi_exit: int, *, sigterm_self: bool = False,
         error: Exception | None = None,
+        failed_builds: list[tuple[str, str | None]] | None = None,
+        force_llm: bool = False,
+        indexed: bool = True,
     ) -> list[str]:
         """Run ``cmd_index`` with a multi run that ends in *multi_exit*.
 
         With *sigterm_self* the multi run gets a SIGTERM that no index run
         sent, the way a CI timeout stops it, and *multi_exit* is the exit
         code that ``cmd_index`` must give.  With *error* the multi run
-        raises it, and ``cmd_index`` must raise it again.
+        raises it, and ``cmd_index`` must raise it again.  *failed_builds*
+        are the builds that the multi run names as failed.
 
         Returns the texts that ``autobuild.record_problem`` got, and
         "cleared" for each ``autobuild.clear_problem``.
@@ -323,7 +391,7 @@ class TestTheProblemOfAMultiRun:
         import fw_context_mcp.indexer.build as build_mod
         import fw_context_mcp.utils as utils_mod
         from fw_context_mcp.cli import _index as index_mod
-        from fw_context_mcp.config.settings import IndexConfig
+        from fw_context_mcp.config.settings import IndexConfig, LLMConfig
         from fw_context_mcp.indexer.build import BuildConfig
 
         # The real config classes: cmd_index reads more of them with each
@@ -335,6 +403,7 @@ class TestTheProblemOfAMultiRun:
                 default_factory=lambda: BuildConfig(system="zephyr", variants=[BuildVariant(name="one")])
             )
             cache_server: None = None
+            llm: LLMConfig = field(default_factory=LLMConfig)
 
         cfg = _Cfg(index=IndexConfig(db_dir=tmp_path / "index"))
         recorded: list[str] = []
@@ -359,22 +428,25 @@ class TestTheProblemOfAMultiRun:
                 raise AssertionError("the SIGTERM handler did not stop the run")
             if error is not None:
                 raise error
+            if failed_builds is not None:
+                a[0].failed_builds = failed_builds
+                a[0].indexed_a_build = indexed
             return multi_exit
+
+        def _record_run(db_dir, failed, covers, *, indexed) -> None:
+            recorded.extend([f"{(build.variant, build.image)}: {build.text}" for build in failed] or ["cleared"])
 
         monkeypatch.setattr(index_mod, "_run_multi", _multi)
         monkeypatch.setattr(
             index_mod.autobuild, "record_problem",
             lambda db_dir, text, **kw: recorded.append(text),
         )
-        monkeypatch.setattr(
-            index_mod.autobuild, "clear_problem",
-            lambda db_dir: recorded.append("cleared"),
-        )
+        monkeypatch.setattr(index_mod.autobuild, "record_run", _record_run)
 
         args = SimpleNamespace(
             verbose=False, project=None, background=True, build=False,
             no_clean=False, force=False, takeover=False,
-            vendor_paths=None, project_paths=None,
+            vendor_paths=None, project_paths=None, force_llm=force_llm,
         )
         if error is None:
             assert index_mod.cmd_index(args) == multi_exit
@@ -406,6 +478,33 @@ class TestTheProblemOfAMultiRun:
         assert len(recorded) == 1
         assert "The last index run failed (exit code 1)" in recorded[0]
         assert str(tmp_path / "index" / "pid" / "reindex.log") in recorded[0]
+
+    def test_a_run_with_a_failed_build_names_it(self, monkeypatch, tmp_path: Path):
+        """The other builds have their index, thus the text and the marker must not speak for them."""
+        failed: list[tuple[str, str | None]] = [("a", None), ("b", "boot")]
+        recorded = self._run(monkeypatch, tmp_path, 1, failed_builds=failed)
+
+        assert [text.split(" (")[0] for text in recorded] == [
+            "('a', None): The last index run failed for the build a",
+            "('b', 'boot'): The last index run failed for the build b/boot",
+        ]
+
+    @pytest.mark.parametrize(("multi_exit", "failed_builds", "indexed", "ended"), [
+        (0, None, True, True), (1, [("a", None)], True, True), (1, [("a", None)], False, False), (1, None, False, False),
+    ])
+    def test_force_llm_ends_when_single_builds_failed(
+        self, monkeypatch, tmp_path: Path, multi_exit, failed_builds, indexed, ended,
+    ):
+        """With a variant that never builds, the command never ended, and the next one took its analyses."""
+        from fw_context_mcp.cli import _index as index_mod
+
+        finished: list[bool] = []
+        monkeypatch.setattr(index_mod.force_llm_marker, "since_for", lambda *a: ("2026-01-01 00:00:00", False))
+        monkeypatch.setattr(index_mod.force_llm_marker, "finish", lambda db_dir: finished.append(True) or True)
+
+        self._run(monkeypatch, tmp_path, multi_exit, failed_builds=failed_builds, force_llm=True, indexed=indexed)
+
+        assert finished == ([True] if ended else [])
 
     def test_a_run_that_ends_well_clears_the_problem(self, monkeypatch, tmp_path: Path):
         assert self._run(monkeypatch, tmp_path, 0) == ["cleared"]

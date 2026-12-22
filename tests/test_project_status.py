@@ -305,6 +305,50 @@ class TestProjectFacts:
         assert started == ["h-app"], f"the scan started from {started}, and the bootloader sorts first"
 
 
+    def test_a_failed_build_is_a_reason_of_that_build_only(self, tmp_path):
+        from fw_context_mcp.indexer.autobuild import FailedBuild, record_run
+
+        root = _project(tmp_path, TWO_IMAGES)
+        text = "The last index run failed for boot."
+        record_run(tmp_path / "index" / PROJECT_ID, [FailedBuild("", "boot", text)], None, indexed=True)
+
+        result = get_project_status(project_root=str(root))
+
+        assert [(b["image"], b["status"], b["reindex_state"]) for b in result["builds"]] == [
+            ("app", "ready", None), ("boot", "reindex_needed", "failed"),
+        ]
+        assert result["reindex_reasons"] == [f"build boot: {text}"]
+
+    def test_a_failed_build_without_an_index_is_listed(self, tmp_path):
+        """No build row holds its reason.  The config does not name it: PlatformIO gives its environments to the run."""
+        from fw_context_mcp.indexer.autobuild import FailedBuild, record_run
+
+        root = _project(tmp_path, [("h-a", "a", ""), ("h-b", "b", "app")])
+        failed = [FailedBuild("a", None, "a text"), FailedBuild("ghost", None, "ghost text"), FailedBuild("b", "boot", "boot text")]
+        record_run(tmp_path / "index" / PROJECT_ID, failed, None, indexed=True)
+
+        result = get_project_status(project_root=str(root))
+
+        assert result["failed_not_indexed"] == [
+            {"variant": "ghost", "image": None, "reason": "ghost text"},
+            {"variant": "b", "image": "boot", "reason": "boot text"},
+        ]
+        assert "The last index run failed for ghost, b/boot, and the index does not hold it" in result["index_message"]
+        assert result["reindex_reasons"] == ["build a: a text"]
+
+
+    def test_a_run_in_progress_hides_the_failed_build(self, tmp_path, monkeypatch):
+        """The run can repair it, thus the answer must not send the caller to the user."""
+        from fw_context_mcp.indexer.autobuild import FailedBuild, record_run
+        from fw_context_mcp.mcp.handlers import maintenance
+
+        root = _project(tmp_path, [("h-a", "a", "")])
+        record_run(tmp_path / "index" / PROJECT_ID, [FailedBuild("ghost", None, "text")], None, indexed=True)
+        monkeypatch.setattr(maintenance, "read_reindex_state", lambda root: "reindexing")
+
+        assert "failed_not_indexed" not in get_project_status(project_root=str(root))
+
+
 class TestProjectMessage:
     def test_builds_without_full_header_tracking_are_not_up_to_date(self, tmp_path):
         """The message must not say "fully up to date" beside a warning that says "degraded"."""
