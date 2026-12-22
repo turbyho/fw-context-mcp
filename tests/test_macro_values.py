@@ -37,6 +37,7 @@ from fw_context_mcp.indexer.macros import (
     store_values_of_build,
 )
 from fw_context_mcp.path_key import canonical_path
+from tests._preprocessor import macros_of_unit
 from tests._toolchains import unit_of
 
 CONFIG = "testhash"
@@ -77,18 +78,31 @@ class TestNoAnswer:
 
     def test_a_source_that_does_not_exist(self, tmp_path: Path):
         with pytest.raises(NoMacroAnswer, match="does not exist"):
-            macros.definitions_at_end_of_unit([], tmp_path / "gone.c")
+            macros_of_unit([], tmp_path / "gone.c")
 
     def test_a_preprocessor_that_fails(self, tmp_path: Path, monkeypatch):
         source = tmp_path / "a.c"
         source.write_text("#error stop\n", encoding="utf-8")
-        monkeypatch.setattr(
-            macros, "run_clang",
-            lambda *args, **kwargs: subprocess.CompletedProcess(args, 1, b"", b"a.c:1:2: error: stop\n"),
-        )
+        monkeypatch.setattr(macros, "start_clang", lambda *args, **kwargs: _Ended(1, stderr=b"a.c:1:2: error: stop\n"))
 
         with pytest.raises(NoMacroAnswer, match="exit 1"):
-            macros.definitions_at_end_of_unit([], source, clang_binary="clang")
+            macros_of_unit([], source, clang_binary="clang")
+
+
+class _Ended:
+    """A clang that ended at once, in place of ``_clang_cli.ClangProcess``."""
+
+    def __init__(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> None:
+        self._result = subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+    def result(self) -> subprocess.CompletedProcess[bytes]:
+        return self._result
+
+    def kill(self) -> None:
+        pass
+
+    def close(self, deadline: float | None = None) -> None:
+        pass
 
 
 def _db(tmp_path: Path):
@@ -291,10 +305,11 @@ def test_the_step_names_each_unit_with_no_answer(tmp_path: Path, monkeypatch, ca
     """Before, ``pass`` swallowed each error of the step, and no line said so."""
     conn = _db(tmp_path)
     try:
-        def no_clang(unit):
-            raise NoMacroAnswer("clang cannot run: no such file")
+        def no_clang(*args, **kwargs):
+            raise FileNotFoundError("no such file")
 
-        monkeypatch.setattr(macros, "_answer_of_unit", no_clang)
+        (tmp_path / "a.c").write_text("", encoding="utf-8")
+        monkeypatch.setattr(macros, "start_clang", no_clang)
         ctx = {"config_hash": CONFIG, "units": [_unit(tmp_path, "a.c")], "project_root": tmp_path}
         with caplog.at_level(logging.WARNING, logger=_postprocess.log.name):
             _postprocess._step_expand_macros(conn, ctx)
@@ -316,10 +331,10 @@ def test_an_error_of_the_start_of_clang_is_no_answer_for_that_unit(tmp_path: Pat
     def gone(*args, **kwargs):
         raise NotADirectoryError(20, "Not a directory", str(tmp_path / "build"))
 
-    monkeypatch.setattr(macros, "run_clang", gone)
+    monkeypatch.setattr(macros, "start_clang", gone)
 
     with pytest.raises(NoMacroAnswer, match="clang cannot run"):
-        macros.definitions_at_end_of_unit([], source, clang_binary="clang", cwd=tmp_path / "build")
+        macros_of_unit([], source, clang_binary="clang", cwd=tmp_path / "build")
 
 
 def test_a_failed_step_keeps_the_writes_of_the_steps_before(tmp_path: Path, monkeypatch):
@@ -380,7 +395,7 @@ class TestTheDependencyFile:
         source.write_text('#include "config.h"\nint x = LEVEL;\n', encoding="utf-8")
 
         unit = unit_of(source, toolchain, ["-Iinc", "-include", "forced.h"], directory=tmp_path)
-        answer = macros.definitions_at_end_of_unit(unit.clang_args, source, cwd=tmp_path)
+        answer = macros_of_unit(unit.clang_args, source, cwd=tmp_path)
 
         root = canonical_path(tmp_path)
         assert {root / "main.c", root / "inc" / "config.h", root / "forced.h"} <= answer.files
@@ -441,7 +456,7 @@ class TestTheFlagsOfThePreprocessor:
             source, toolchain, ["-iprefix", prefix, "-iwithprefixbefore", "newlib/platform_include"],
             directory=tmp_path,
         )
-        answer = macros.definitions_at_end_of_unit(unit.clang_args, source, cwd=tmp_path)
+        answer = macros_of_unit(unit.clang_args, source, cwd=tmp_path)
 
         assert answer.definitions["PLATFORM_LEVEL"].value == "7"
         assert canonical_path(prefixed / "platform.h") in answer.files
@@ -520,15 +535,15 @@ def test_a_dependency_file_that_cannot_be_removed_keeps_the_answer(tmp_path: Pat
     def clang(binary, arguments, *, timeout, cwd):
         written.append(Path(arguments[arguments.index("-MF") + 1]))
         written[-1].write_text(f"unit: {source}\n", encoding="utf-8")
-        return subprocess.CompletedProcess(arguments, 0, b"#define A 1\n", b"")
+        return _Ended(0, b"#define A 1\n")
 
     def held(path):
         raise PermissionError(13, "The process cannot access the file", str(path))
 
-    monkeypatch.setattr(macros, "run_clang", clang)
+    monkeypatch.setattr(macros, "start_clang", clang)
     monkeypatch.setattr(macros, "remove_file", held)
     with caplog.at_level(logging.WARNING, logger=macros.log.name):
-        answer = macros.definitions_at_end_of_unit([], source, clang_binary="clang", cwd=tmp_path)
+        answer = macros_of_unit([], source, clang_binary="clang", cwd=tmp_path)
 
     assert answer.definitions == {"A": MacroDefinition("1", "", False)}
     assert "stays in the temporary directory" in caplog.text
@@ -541,10 +556,126 @@ def test_a_dependency_file_that_clang_did_not_write_is_named(tmp_path: Path, mon
     """clang ended with 0 and wrote no dependency file: the reason says so, not "no rule" of an empty file."""
     source = tmp_path / "a.c"
     source.write_text("#define A 1\n", encoding="utf-8")
-    monkeypatch.setattr(
-        macros, "run_clang",
-        lambda binary, arguments, *, timeout, cwd: subprocess.CompletedProcess(arguments, 0, b"#define A 1\n", b""),
-    )
+    monkeypatch.setattr(macros, "start_clang", lambda *args, **kwargs: _Ended(0, b"#define A 1\n"))
 
     with pytest.raises(NoMacroAnswer, match="wrote no dependency file"):
-        macros.definitions_at_end_of_unit([], source, clang_binary="clang", cwd=tmp_path)
+        macros_of_unit([], source, clang_binary="clang", cwd=tmp_path)
+
+
+class _FakeClang:
+    """Records which processes run, in place of ``start_clang``: the process of ``u<N>.c`` defines ``N``."""
+
+    def __init__(self, broken: int | None = None) -> None:
+        self.started: list[int] = []
+        self.running: set[int] = set()
+        self.most_at_once = 0
+        self.close_fails: set[int] = set()
+        self._broken = broken
+
+    def __call__(self, binary, arguments, *, timeout, cwd):
+        fake = self
+        number = int(Path(arguments[arguments.index("-MD") - 1]).stem[1:])
+        Path(arguments[arguments.index("-MF") + 1]).write_text(f"unit: u{number}.c\n", encoding="utf-8")
+        fake.started.append(number)
+        fake.running.add(number)
+        fake.most_at_once = max(fake.most_at_once, len(fake.running))
+
+        class Process(_Ended):
+            def close(self, deadline: float | None = None) -> None:
+                fake.running.discard(number)
+                if number in fake.close_fails:
+                    raise KeyboardInterrupt
+
+        return Process(int(number == self._broken), f"#define N {number}\n".encode(), b"broken")
+
+
+class TestTheProcessesOfABuild:
+    """clang runs for the next units while the step reads an answer, and the answers come in the order of the units."""
+
+    @staticmethod
+    def _units(tmp_path: Path, count: int) -> list[SimpleNamespace]:
+        units = [_unit(tmp_path, f"u{number}.c") for number in range(count)]
+        for unit in units:
+            unit.file.write_text("", encoding="utf-8")
+        return units
+
+    def test_the_answers_come_in_the_order_of_the_units(self, tmp_path: Path, monkeypatch):
+        fake = _FakeClang(broken=13)
+        monkeypatch.setattr(macros, "start_clang", fake)
+        answers = dict(macros._answers_of_clang(self._units(tmp_path, 30)))
+        assert list(answers) == list(range(30))
+        assert isinstance(answers.pop(13), NoMacroAnswer)
+        assert {number: answer.definitions["N"].value for number, answer in answers.items()} == {
+            number: str(number) for number in range(30) if number != 13
+        }
+        assert fake.most_at_once == macros._PROCESSES
+        assert not fake.running
+
+    def test_a_unit_that_cannot_start_keeps_its_place(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(macros, "start_clang", _FakeClang())
+        units = self._units(tmp_path, 12)
+        units[4].file.unlink()
+        answers = dict(macros._answers_of_clang(units))
+        assert "does not exist" in str(answers[4])
+        assert [number for number, answer in answers.items() if isinstance(answer, NoMacroAnswer)] == [4]
+
+    def test_a_stop_of_the_run_closes_each_process(self, tmp_path: Path, monkeypatch):
+        """The stop is an exception in the loop that takes the answers."""
+        fake = _FakeClang()
+
+        def stop(*_args: object) -> str:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(macros, "start_clang", fake)
+        monkeypatch.setattr(macros, "canonical_key", stop)
+        conn = _db(tmp_path)
+        try:
+            with pytest.raises(KeyboardInterrupt) as caught:
+                store_values_of_build(conn, CONFIG, self._units(tmp_path, 50), tmp_path)
+            # *caught* keeps the frames of the error, and with them the generator.
+            assert caught.tb is not None
+            assert not fake.running
+            assert len(fake.started) == macros._PROCESSES
+        finally:
+            conn.close()
+
+    def test_a_second_stop_during_the_clean_up_leaves_no_process(self, tmp_path: Path, monkeypatch):
+        fake = _FakeClang()
+        monkeypatch.setattr(macros, "start_clang", fake)
+        answers = macros._answers_of_clang(self._units(tmp_path, 20))
+        next(answers)
+        fake.close_fails = {3}
+        with pytest.raises(KeyboardInterrupt):
+            answers.close()
+        assert not fake.running
+
+    def test_a_build_without_units(self):
+        assert list(macros._answers_of_clang([])) == []
+
+
+class TestTheKnownLines:
+    """Each different line is read once for all units of a build."""
+
+    def test_one_line_of_two_units_gives_one_object(self):
+        known: macros.KnownLines = {}
+        first = parse_definitions(["#define A 1\n", "#define B 2\n"], known)
+        second = parse_definitions(["#define A 1\n", "#define B 3\n"], known)
+        assert second["A"] is first["A"]
+        assert (first["B"].value, second["B"].value) == ("2", "3")
+
+    def test_the_same_text_without_the_known_lines(self):
+        lines = ["#define A 1\n", "#define F(a,b) a b\n", "no definition\n", "#define E \n", "#define A 2\n"]
+        assert parse_definitions(lines, {}) == parse_definitions(lines)
+        assert parse_definitions(lines)["A"].value == "2"
+
+
+def test_equal_definitions_of_two_objects_are_one_state():
+    """A fake answer of a test makes an object for each unit, and two lines can differ only in their end."""
+    states = macros._States()
+    states.add(macros.MacroDefinition("1", "", False))
+    states.add(macros.MacroDefinition("1", "", False))
+    states.add(None)
+    states.add_no_answer()
+    assert states.counts() == {
+        ("defined", "1", "", False): 2, ("undefined", "", "", False): 1, ("no_answer", "", "", False): 1,
+    }

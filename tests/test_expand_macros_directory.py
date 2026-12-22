@@ -22,7 +22,9 @@ def test_a_relative_include_is_read_from_the_directory_of_the_compilation(tmp_pa
     source.write_text("int main(void) { return FROM_BUILD; }\n", encoding="utf-8")
     unit = unit_of(source, toolchain, ["-include", "generated/config.h"], directory=build)
 
-    definitions = macros._answer_of_unit(unit).definitions
+    [(_, answer)] = macros._answers_of_clang([unit])
 
+    assert isinstance(answer, macros.UnitMacros), answer
+    definitions = answer.definitions
     # clang finds generated/config.h only from the directory of the build.
     assert definitions["FROM_BUILD"].value == "9"

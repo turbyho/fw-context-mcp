@@ -20,6 +20,7 @@ import pytest
 from fw_context_mcp import utils
 from fw_context_mcp.indexer import _clang_cli, asm, macros
 from fw_context_mcp.utils import CLANG_POSIX_RESPONSE_FILE, response_file, response_file_text
+from tests._preprocessor import macros_of_unit
 from tests._toolchains import unit_of
 
 # More than 32767 characters of flags, as the include paths of a large unit.
@@ -92,17 +93,26 @@ def test_the_macro_expansion_gives_clang_a_short_command_line(tmp_path: Path, mo
     source.write_text("#define A 1\n", encoding="utf-8")
     seen: list[tuple[list[str], str]] = []
 
-    def run(cmd, **kwargs):
-        text = Path(cmd[-1][1:]).read_text(encoding="utf-8")
-        seen.append((cmd, text))
-        # The dependency file that clang writes for -MD -MF <file>.
-        lines = text.splitlines()
-        Path(lines[lines.index("-MF") + 1]).write_text(f"unit: {source}\n", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, b"#define A 1\n", b"")
+    class Popen:
+        args = "clang"
 
-    monkeypatch.setattr(_clang_cli.subprocess, "run", run)
+        def __init__(self, cmd, *, stdout, **kwargs):
+            text = Path(cmd[-1][1:]).read_text(encoding="utf-8")
+            seen.append((cmd, text))
+            # The dependency file that clang writes for -MD -MF <file>.
+            lines = text.splitlines()
+            Path(lines[lines.index("-MF") + 1]).write_text(f"unit: {source}\n", encoding="utf-8")
+            stdout.write(b"#define A 1\n")
 
-    answer = macros.definitions_at_end_of_unit(_LONG_FLAGS, source, clang_binary="clang", cwd=tmp_path)
+        def wait(self, timeout):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(_clang_cli.subprocess, "Popen", Popen)
+
+    answer = macros_of_unit(_LONG_FLAGS, source, clang_binary="clang", cwd=tmp_path)
     assert answer.definitions == {"A": macros.MacroDefinition("1", "", False)}
     assert answer.files == frozenset({macros.canonical_path(source)})
     [(cmd, text)] = seen
@@ -142,7 +152,7 @@ def test_a_unit_with_flags_longer_than_a_windows_command_line_gets_its_macros(tm
     flags = [*unit_of(source, toolchain).clang_args, *_LONG_FLAGS, "-DFROM_FLAGS=3"]
     assert sum(len(flag) + 1 for flag in flags) > 32767
 
-    expanded = macros.definitions_at_end_of_unit(flags, source, cwd=tmp_path).definitions
+    expanded = macros_of_unit(flags, source, cwd=tmp_path).definitions
 
     assert expanded["TEMP_HYSTERESIS"].value == "0.5f"
     assert expanded["FROM_FLAGS"].value == "3"

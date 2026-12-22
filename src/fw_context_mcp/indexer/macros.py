@@ -31,16 +31,17 @@ import logging
 import sqlite3
 import subprocess
 import tempfile
-from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections import Counter, deque
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from ..path_key import canonical_key, canonical_path, index_key
 from ..utils import remove_file
+from ._clang_cli import ClangProcess, close_deadline, start_clang
 from ._clang_cli import clang_binary as _clang_binary
-from ._clang_cli import run_clang
 from ._driver_options import DRIVER_TAKES_NEXT
 from ._parsed_text import decode_lines
 
@@ -137,8 +138,34 @@ def parse_dependency_file(text: str) -> list[str]:
     return names
 
 
-def parse_definitions(lines: Iterable[str]) -> dict[str, MacroDefinition]:
+#: The definition in each line of the output of ``clang -dM -E`` that was
+#: read before: ``(name, definition)``, or None for a line without one.
+KnownLines = dict[str, tuple[str, MacroDefinition] | None]
+
+
+def parse_definitions(lines: Iterable[str], known: KnownLines | None = None) -> dict[str, MacroDefinition]:
     """Return the definitions in the output of ``clang -dM -E``, by name.
+
+    *known* keeps each line that a call read, for the next calls.  WHY: a
+    unit gives about 39 000 lines, and 100 units of a Zephyr build gave
+    66 000 different ones, thus the parse of each line of each unit took
+    more time than clang.  Two units with one line get one object for its
+    definition.
+    """
+    known = {} if known is None else known
+    definitions: dict[str, MacroDefinition] = {}
+    for line in lines:
+        try:
+            found = known[line]
+        except KeyError:
+            found = known[line] = _definition_of_line(line.rstrip("\r\n"))
+        if found is not None:
+            definitions[found[0]] = found[1]
+    return definitions
+
+
+def _definition_of_line(line: str) -> tuple[str, MacroDefinition] | None:
+    """Return the name and the definition of one line, or None when the line has none.
 
     Each line is ``#define NAME definition`` or ``#define NAME(params)
     definition``, with one space before the definition, which can be empty
@@ -147,25 +174,21 @@ def parse_definitions(lines: Iterable[str]) -> dict[str, MacroDefinition]:
     A ``(`` that touches the name opens the parameter list, as in the
     preprocessor: ``#define OBJ (1)`` is object-like.
     """
-    definitions: dict[str, MacroDefinition] = {}
-    for line in lines:
-        if not line.startswith("#define "):
-            continue
-        rest = line[len("#define "):]
-        name_end = next((i for i, char in enumerate(rest) if char in " ("), len(rest))
-        name = rest[:name_end]
-        if not name:
-            continue
-        tail = rest[name_end:]
-        if tail.startswith("("):
-            close = tail.find(")")
-            if close < 0:
-                continue
-            params = ", ".join(part.strip() for part in tail[1:close].split(",") if part.strip())
-            definitions[name] = MacroDefinition(_body(tail[close + 1:]), params, True)
-        else:
-            definitions[name] = MacroDefinition(_body(tail), "", False)
-    return definitions
+    if not line.startswith("#define "):
+        return None
+    rest = line[len("#define "):]
+    name_end = next((i for i, char in enumerate(rest) if char in " ("), len(rest))
+    name = rest[:name_end]
+    if not name:
+        return None
+    tail = rest[name_end:]
+    if not tail.startswith("("):
+        return name, MacroDefinition(_body(tail), "", False)
+    close = tail.find(")")
+    if close < 0:
+        return None
+    params = ", ".join(part.strip() for part in tail[1:close].split(",") if part.strip())
+    return name, MacroDefinition(_body(tail[close + 1:]), params, True)
 
 
 def _body(text: str) -> str:
@@ -173,15 +196,8 @@ def _body(text: str) -> str:
     return text[1:] if text.startswith(" ") else text
 
 
-def definitions_at_end_of_unit(
-    flags: Sequence[str],
-    file_path: Path,
-    *,
-    clang_binary: str | None = None,
-    timeout: float = 30.0,
-    cwd: str | Path | None = None,
-) -> UnitMacros:
-    """Run ``clang -dM -E`` on the unit *file_path* with its *flags*, and return the definitions at its end and the files that it read.
+class _UnitPreprocessor:
+    """One run of ``clang -dM -E`` on a unit: start it, do other work, then take its answer.
 
     WHY ``clang -dM -E`` and not only the AST: libclang gives the text of
     each ``#define`` directive in a file.  The preprocessor of the unit
@@ -189,43 +205,107 @@ def definitions_at_end_of_unit(
     ``#undef`` and a new ``#define``), and it adds the ``-D`` macros of the
     flags and the predefined macros of the target.  *cwd* is the directory
     of the compilation: a relative path in the flags is relative to it,
-    and so is a relative name in the dependency file.
+    and so is a relative name in the dependency file.  *known* holds the
+    lines that other units gave (:func:`parse_definitions`).
 
-    Raise :class:`NoMacroAnswer` when clang cannot run (each OSError of the
-    start), runs out of time, or fails, and when the source file does not
-    exist.  WHY no empty
-    answer: an empty answer reads as "no macro is defined at the end of
-    the unit", which is a wrong value for each row.  Before, a missing
-    source file was replaced with an empty file, with that result.
+    :meth:`start` and :meth:`answer` raise :class:`NoMacroAnswer` when clang
+    cannot run (each OSError of the start), runs out of time, or fails, and
+    when the source file does not exist.  WHY no empty answer: an empty
+    answer reads as "no macro is defined at the end of the unit", which is a
+    wrong value for each row.  Before, a missing source file was replaced
+    with an empty file, with that result.
+
+    The caller must call :meth:`close`, also when :meth:`start` failed.
     """
-    if not file_path.exists():
-        raise NoMacroAnswer(f"the source file {file_path} does not exist")
-    cmd = [clang_binary or _clang_binary(), "-dM", "-E", *_sanitize_flags(flags), str(file_path)]
-    # A directory of its own, and clang makes the file in it.  WHY not a
-    # file of mkstemp: a scanner of Windows can hold a new file, and clang
-    # then could not open it for its write.  WHY not a TemporaryDirectory:
-    # its cleanup raised the error of a held file out of this function, and
-    # the macros step then lost the values of each unit.
-    directory = Path(tempfile.mkdtemp(prefix="fwctx-deps-"))
-    dependency_file = directory / "unit.d"
-    try:
+
+    def __init__(
+        self, flags: Sequence[str], file_path: Path, *, clang_binary: str | None = None, timeout: float = 30.0,
+        cwd: str | Path | None = None, known: KnownLines | None = None,
+    ) -> None:
+        self._flags = flags
+        self._file_path = file_path
+        self._binary = clang_binary
+        self._timeout = timeout
+        self._cwd = cwd
+        self._known = known
+        self._directory: Path | None = None
+        self._process: ClangProcess | None = None
+
+    def start(self) -> None:
+        """Start clang and return at once."""
+        if not self._file_path.exists():
+            raise NoMacroAnswer(f"the source file {self._file_path} does not exist")
+        flags = _sanitize_flags(self._flags)
+        # A directory of its own, and clang makes the file in it.  WHY not a
+        # file of mkstemp: a scanner of Windows can hold a new file, and clang
+        # then could not open it for its write.  WHY not a TemporaryDirectory:
+        # its cleanup raised the error of a held file out of this function, and
+        # the macros step then lost the values of each unit.
+        self._directory = Path(tempfile.mkdtemp(prefix="fwctx-deps-"))
         # -MT: a target of our choice, thus the first ": " ends it
         # (parse_dependency_file).
-        arguments = [*cmd[1:], "-MD", "-MF", str(dependency_file), "-MT", "unit"]
-        result, dependency_text = _run_with_dependency_file(cmd[0], arguments, dependency_file, timeout, cwd)
-    finally:
-        _remove_dependency_directory(directory, dependency_file)
-    # WHY bytes and decode_lines: a value is text of the sources, decoded as
-    # the content fill decodes them (UTF-8 with replacement).  ``text=True``
-    # decoded it in the locale: on Windows the ANSI code page, and a byte
-    # that is no UTF-8 stopped the run with UnicodeDecodeError on Linux.
-    definitions = parse_definitions(line.rstrip("\r\n") for line in decode_lines(result.stdout))
-    try:
-        names = parse_dependency_file(dependency_text)
-    except ValueError as exc:
-        raise NoMacroAnswer(f"the dependency file of clang -dM -E: {exc}") from exc
-    base = Path(cwd) if cwd is not None else Path.cwd()
-    return UnitMacros(definitions, frozenset(canonical_path(base / name) for name in names))
+        arguments = [
+            "-dM", "-E", *flags, str(self._file_path),
+            "-MD", "-MF", str(self._dependency_file(self._directory)), "-MT", "unit",
+        ]
+        try:
+            self._process = start_clang(
+                self._binary or _clang_binary(), arguments, timeout=self._timeout, cwd=self._cwd,
+            )
+        except OSError as exc:
+            # The text of the error: clang can be missing, the temporary
+            # directory of the response file can be missing too, and the
+            # directory of the compilation can be gone or not readable.  It is
+            # an answer for this unit, and the other units go on.
+            raise NoMacroAnswer(f"clang cannot run: {exc}") from exc
+
+    @staticmethod
+    def _dependency_file(directory: Path) -> Path:
+        return directory / "unit.d"
+
+    def answer(self) -> UnitMacros:
+        """Wait for clang, and return the definitions at the end of the unit and the files that it read."""
+        if self._process is None or self._directory is None:
+            raise RuntimeError("the preprocessor of the unit did not start")
+        try:
+            result = self._process.result()
+        except subprocess.TimeoutExpired as exc:
+            raise NoMacroAnswer(f"clang -dM -E ran longer than {self._timeout:.0f} s") from exc
+        if result.returncode != 0:
+            stderr = result.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise NoMacroAnswer(f"clang -dM -E failed (exit {result.returncode}): {stderr[0] if stderr else ''}")
+        try:
+            # UTF-8 with the bytes that are no UTF-8 kept: a name of a POSIX
+            # file is bytes, and ``canonical_path`` takes the same string
+            # back to the same bytes.
+            dependencies = self._dependency_file(self._directory).read_bytes().decode("utf-8", "surrogateescape")
+        except OSError as exc:
+            raise NoMacroAnswer(f"clang -dM -E wrote no dependency file: {exc}") from exc
+        # WHY bytes and decode_lines: a value is text of the sources, decoded as
+        # the content fill decodes them (UTF-8 with replacement).  ``text=True``
+        # decoded it in the locale: on Windows the ANSI code page, and a byte
+        # that is no UTF-8 stopped the run with UnicodeDecodeError on Linux.
+        definitions = parse_definitions(decode_lines(result.stdout), self._known)
+        try:
+            names = parse_dependency_file(dependencies)
+        except ValueError as exc:
+            raise NoMacroAnswer(f"the dependency file of clang -dM -E: {exc}") from exc
+        base = Path(self._cwd) if self._cwd is not None else Path.cwd()
+        return UnitMacros(definitions, frozenset(canonical_path(base / name) for name in names))
+
+    def kill(self) -> None:
+        """Kill clang when it still runs, and do not wait for its end."""
+        if self._process is not None:
+            self._process.kill()
+
+    def close(self, deadline: float | None = None) -> None:
+        """Kill clang when it still runs, and remove the files of the run; *deadline* as for ``ClangProcess.close``."""
+        try:
+            if self._process is not None:
+                self._process.close(deadline)
+        finally:
+            if self._directory is not None:
+                _remove_dependency_directory(self._directory, self._dependency_file(self._directory))
 
 
 def _remove_dependency_directory(directory: Path, dependency_file: Path) -> None:
@@ -241,34 +321,6 @@ def _remove_dependency_directory(directory: Path, dependency_file: Path) -> None
         directory.rmdir()
     except OSError as exc:
         log.warning("The dependency file %s stays in the temporary directory: %s", dependency_file, exc)
-
-
-def _run_with_dependency_file(
-    binary: str, arguments: list[str], dependency_file: Path, timeout: float, cwd: str | Path | None,
-) -> tuple[subprocess.CompletedProcess[bytes], str]:
-    """Run clang, and return its result and the text of its dependency file; raise :class:`NoMacroAnswer` for each failure.
-
-    The text is decoded as UTF-8, with the bytes that are no UTF-8 kept
-    (``surrogateescape``): a name of a POSIX file is bytes, and
-    ``canonical_path`` takes the same string back to the same bytes.
-    """
-    try:
-        result = run_clang(binary, arguments, timeout=timeout, cwd=cwd)
-    except OSError as exc:
-        # The text of the error: clang can be missing, the temporary
-        # directory of the response file can be missing too, and the
-        # directory of the compilation can be gone or not readable.  It is
-        # an answer for this unit, and the other units go on.
-        raise NoMacroAnswer(f"clang cannot run: {exc}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise NoMacroAnswer(f"clang -dM -E ran longer than {timeout:.0f} s") from exc
-    if result.returncode != 0:
-        stderr = result.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise NoMacroAnswer(f"clang -dM -E failed (exit {result.returncode}): {stderr[0] if stderr else ''}")
-    try:
-        return result, dependency_file.read_bytes().decode("utf-8", "surrogateescape")
-    except OSError as exc:
-        raise NoMacroAnswer(f"clang -dM -E wrote no dependency file: {exc}") from exc
 
 
 # The options that select an other output than the preprocessed text, or
@@ -361,6 +413,131 @@ class MacroValuesReport:
     no_answer: list[tuple[str, str]] = field(default_factory=list)
 
 
+class _States:
+    """The states of one macro row, each with the count of units.
+
+    WHY not a Counter: a build counts each row of each file of each unit
+    (102 000 rows and 238 units for one image), and in most rows each unit
+    has the same definition.  The first definition has a counter of its own,
+    compared by identity: one line of the preprocessor gives one object
+    (:func:`parse_definitions`).  An equal definition that is another object
+    goes to the Counter, and :meth:`counts` adds the two.
+    """
+
+    __slots__ = ("_first", "_others", "_units_of_first")
+
+    def __init__(self) -> None:
+        self._first: MacroDefinition | None = None
+        self._units_of_first = 0
+        self._others: Counter[tuple[State, str, str, bool]] | None = None
+
+    def add(self, definition: MacroDefinition | None) -> None:
+        """Count a unit at whose end the name has *definition*, or None after an ``#undef``."""
+        if definition is not None and definition is self._first:
+            self._units_of_first += 1
+        elif definition is not None and self._first is None:
+            self._first, self._units_of_first = definition, 1
+        else:
+            self._add_other(_state_of(definition))
+
+    def add_no_answer(self) -> None:
+        """Count a unit that gave no answer."""
+        self._add_other(("no_answer", "", "", False))
+
+    def _add_other(self, state: tuple[State, str, str, bool]) -> None:
+        if self._others is None:
+            self._others = Counter()
+        self._others[state] += 1
+
+    def counts(self) -> Counter[tuple[State, str, str, bool]]:
+        """Return the count of units for each state."""
+        counts = Counter(self._others or {})
+        if self._first is not None:
+            counts[_state_of(self._first)] += self._units_of_first
+        return counts
+
+
+def _state_of(definition: MacroDefinition | None) -> tuple[State, str, str, bool]:
+    if definition is None:
+        return "undefined", "", "", False
+    return "defined", definition.value, definition.params, definition.is_function_like
+
+
+#: How many clang processes run, or wait with their output, at the same time.
+#: The read of the answers takes one CPU, and clang must stay ahead of it: on
+#: builds of Zephyr and of Mbed OS, 8 were faster than 4, and 12 and 16 were
+#: not faster than 8.
+_PROCESSES = 8
+
+
+def _answers_of_clang(units: Sequence[Any]) -> Generator[tuple[int, UnitMacros | NoMacroAnswer], None, None]:
+    """Give the position and the answer of the preprocessor for each unit, in the order of *units*.
+
+    The flags and the directory are the ones of the entry of the unit in
+    ``compile_commands.json``: a relative path in the flags is relative to
+    that directory, as for the compiler.
+
+    clang runs for the next units (:data:`_PROCESSES`) while the caller takes
+    the answer of the first one.  The answers come in order, thus the result
+    does not depend on the time that a unit takes.
+
+    When the caller closes the generator, the processes that run are killed.
+    """
+    # For this build only: the lines of a build take tens of MB, and the MCP
+    # server runs for days.
+    known: KnownLines = {}
+    waiting: deque[tuple[int, _UnitPreprocessor, NoMacroAnswer | None]] = deque()
+
+    def take() -> tuple[int, UnitMacros | NoMacroAnswer]:
+        # It leaves the queue after its end: an error in between must not hide
+        # it from the clean-up below.
+        position, preprocessor, failure = waiting[0]
+        answer: UnitMacros | NoMacroAnswer
+        if failure is not None:
+            answer = failure
+        else:
+            try:
+                answer = preprocessor.answer()
+            except NoMacroAnswer as exc:
+                answer = exc
+        preprocessor.close()
+        waiting.popleft()
+        return position, answer
+
+    try:
+        for position, unit in enumerate(units):
+            if len(waiting) == _PROCESSES:
+                yield take()
+            preprocessor = _UnitPreprocessor(unit.clang_args, unit.file, cwd=unit.directory, known=known)
+            waiting.append((position, preprocessor, None))
+            try:
+                preprocessor.start()
+            except NoMacroAnswer as exc:
+                waiting[-1] = position, preprocessor, exc
+        while waiting:
+            yield take()
+    finally:
+        # First the kill of all, then the wait: the processes end together,
+        # and one limit applies to all of them.  The ExitStack closes each one,
+        # also when the close of another one raises (a second Ctrl-C).
+        with ExitStack() as clean_up:
+            deadline = close_deadline()
+            for _, preprocessor, _ in waiting:
+                clean_up.callback(preprocessor.close, deadline)
+                preprocessor.kill()
+
+
+def _answers_of(
+    units: Sequence[Any], answer_of: Callable[[Any], UnitMacros],
+) -> Generator[tuple[int, UnitMacros | NoMacroAnswer], None, None]:
+    """Give the position and the answer of *answer_of* for each unit."""
+    for position, unit in enumerate(units):
+        try:
+            yield position, answer_of(unit)
+        except NoMacroAnswer as exc:
+            yield position, exc
+
+
 def store_values_of_build(
     conn: sqlite3.Connection,
     config_hash: str,
@@ -374,7 +551,7 @@ def store_values_of_build(
     """Store the values of each macro row of *config_hash*: the definition of its name at the end of each unit that reads its file.
 
     The files that a unit reads come from the dependency file of the same
-    run of the preprocessor (:func:`definitions_at_end_of_unit`).  Each row
+    run of the preprocessor (:class:`_UnitPreprocessor`).  Each row
     gets ``expanded_values``: a JSON list of the distinct states, each with
     the count of units, the most frequent first.  ``expanded_value`` holds
     the value only when each unit that reads the file has the same
@@ -395,11 +572,9 @@ def store_values_of_build(
 
     *units* are the C and C++ units of the build (``ctx["units"]`` of the
     post-processing): an assembly unit that reads a header gives no value
-    to its rows.  *answer_of* gives the answer for one unit; the default
-    runs :func:`definitions_at_end_of_unit` with the flags and the
-    directory of the unit.  A test gives a fake.
+    to its rows.  *answer_of* gives the answer for one unit, for a test; the
+    default asks clang (:func:`_answers_of_clang`).
     """
-    answer_of = answer_of or _answer_of_unit
     key_to_id = {row[1]: row[0] for row in conn.execute("SELECT id, path FROM files WHERE config_hash = ?", (config_hash,))}
     rows_of_file: dict[int, list[tuple[int, str]]] = {}
     current: dict[int, tuple[str, str]] = {}
@@ -414,42 +589,36 @@ def store_values_of_build(
         entries_of.setdefault(entry.get("file", ""), []).append(entry)
 
     report = MacroValuesReport(units=len(units), rows=len(current))
-    counts: dict[int, Counter[tuple[State, str, str, bool]]] = {macro_id: Counter() for macro_id in current}
-    for position, unit in enumerate(units):
-        key = index_key(unit.file, project_root)
-        try:
-            answer = answer_of(unit)
-        except NoMacroAnswer as exc:
-            report.no_answer.append((key, str(exc)))
-            entry = _entry_of_listing(entries_of.get(key, []), None if flags_hashes is None else flags_hashes[position])
-            if entry is None:
-                no_answer_rows = list(counts)
-            else:
-                no_answer_rows = [
-                    macro_id
-                    for file_key in {key, *(entry.get("headers") or ())}
-                    for macro_id, _name in rows_of_file.get(key_to_id.get(file_key, -1), ())
-                ]
-            for macro_id in no_answer_rows:
-                counts[macro_id][("no_answer", "", "", False)] += 1
-            continue
-        # The names of the dependency file are canonical paths already
-        # (definitions_at_end_of_unit), thus the key needs no second resolve.
-        rows = [
-            row
-            for file_key in {canonical_key(path, project_root) for path in answer.files}
-            for row in rows_of_file.get(key_to_id.get(file_key, -1), ())
-        ]
-        for macro_id, name in rows:
-            found = answer.definitions.get(name)
-            state: tuple[State, str, str, bool] = ("undefined", "", "", False) if found is None else (
-                "defined", found.value, found.params, found.is_function_like,
-            )
-            counts[macro_id][state] += 1
+    counts: dict[int, _States] = {macro_id: _States() for macro_id in current}
+    # closing: an error in this loop (the stop of the run is one) must kill
+    # the processes that run now, and not when the generator is collected.
+    with closing(_answers_of_clang(units) if answer_of is None else _answers_of(units, answer_of)) as answers:
+        for position, answer in answers:
+            key = index_key(units[position].file, project_root)
+            if isinstance(answer, NoMacroAnswer):
+                report.no_answer.append((key, str(answer)))
+                entry = _entry_of_listing(entries_of.get(key, []), None if flags_hashes is None else flags_hashes[position])
+                if entry is None:
+                    no_answer_rows = list(counts)
+                else:
+                    no_answer_rows = [
+                        macro_id
+                        for file_key in {key, *(entry.get("headers") or ())}
+                        for macro_id, _name in rows_of_file.get(key_to_id.get(file_key, -1), ())
+                    ]
+                for macro_id in no_answer_rows:
+                    counts[macro_id].add_no_answer()
+                continue
+            # The names of the dependency file are canonical paths already
+            # (_UnitPreprocessor.answer), thus the key needs no second resolve.
+            definition_of = answer.definitions.get
+            for file_key in {canonical_key(path, project_root) for path in answer.files}:
+                for macro_id, name in rows_of_file.get(key_to_id.get(file_key, -1), ()):
+                    counts[macro_id].add(definition_of(name))
 
     updates: list[tuple[str, str, int]] = []
-    for macro_id, counter in counts.items():
-        value, values = _column_texts(counter)
+    for macro_id, states in counts.items():
+        value, values = _column_texts(states.counts())
         if (value, values) != current[macro_id]:
             updates.append((value, values, macro_id))
     conn.executemany("UPDATE macros SET expanded_value = ?, expanded_values = ? WHERE id = ?", updates)
@@ -466,16 +635,6 @@ def _entry_of_listing(entries: Sequence[Mapping[str, Any]], flags_hash: str | No
     if flags_hash is None:
         return entries[0] if len(entries) == 1 else None
     return next((entry for entry in entries if entry.get("flags_hash") == flags_hash), None)
-
-
-def _answer_of_unit(unit: Any) -> UnitMacros:
-    """Run :func:`definitions_at_end_of_unit` with the flags and the directory of the compilation of *unit*.
-
-    The directory is the ``directory`` of its entry in
-    ``compile_commands.json``: a relative path in the flags is relative to
-    it, as for the compiler.
-    """
-    return definitions_at_end_of_unit(unit.clang_args, unit.file, cwd=unit.directory)
 
 
 def _column_texts(counter: Counter[tuple[State, str, str, bool]]) -> tuple[str, str]:
