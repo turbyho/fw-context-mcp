@@ -701,7 +701,10 @@ def _step_build_embeddings(conn: sqlite3.Connection, ctx: dict) -> None:
     re-parses each unit, thus the stash holds each vector of the build, and
     the step took all of them back.  ``--force`` promises a new embedding of
     each symbol, also when nothing that the content hash holds changed (a
-    new model under the same name, for example).
+    new model under the same name, for example).  The start of the forced run
+    recorded that the vectors from before the command serve no other symbol
+    (``db.renew_embeddings``).  A vector that the same command made for an
+    earlier build is new, and a later build takes it.
     """
     config_hash = ctx["config_hash"]
     llm_config = ctx["llm_config"]

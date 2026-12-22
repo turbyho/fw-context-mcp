@@ -501,6 +501,19 @@ class TestTransientDefines:
         args = SimpleNamespace(name=None, no_refs=False, force=False)
         kwargs = _build_run_kwargs(args, cfg, tmp_path, "pid", [], [], None)
         assert kwargs["transient_defines"] == ["MY_STAMP"]
+        assert kwargs["force_since"] is None
+
+    def test_force_gives_one_time_to_all_builds_of_the_command(self, tmp_path):
+        """The embeddings of a build compare it with ``updated_at``, which SQLite writes in UTC."""
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        from fw_context_mcp.cli._index import _build_run_kwargs
+
+        args = SimpleNamespace(name=None, no_refs=False, force=True)
+        kwargs = _build_run_kwargs(args, _from_dict({"build": {"system": "makefile"}}), tmp_path, "pid", [], [], None)
+        since = datetime.strptime(kwargs["force_since"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        assert abs((datetime.now(UTC) - since).total_seconds()) < 60
 
     @pytest.mark.parametrize("value", ["{ X = 1 }", "5", "true"])
     def test_a_value_that_is_not_a_list_names_the_file(self, tmpdir, monkeypatch, value):

@@ -4325,6 +4325,16 @@ When fw-context generates embeddings during indexing
 | `embeddings` | BLOB (4 bytes × dim floats — 4096 for mxbai 1024-dim, 16384 for qwen3 4096-dim) | Legacy brute-force (Python) |
 | `vec_symbols` (vec0) | sqlite-vec virtual table | KNN via `MATCH` (C implementation) |
 
+fw-context asks the embedding model only for a text that has no vector in
+the index. A symbol of a new build (a new variant, a new image, or a build
+with a changed `-D` option) takes the vector of a symbol with the same text
+from another build of the project. fw-context stores the vectors during the
+run, thus a run that stops continues from the last stored vectors.
+`fw-context index --force` makes new vectors. In one command, the builds
+share the new vectors of the same text. The vectors from before the command
+stay in the builds that the command did not reach, but no other symbol takes
+them.
+
 The `EmbeddingPhase` prefers `vec0` when available, in an index built
 after fw-context added this feature. The `EmbeddingPhase` falls back to
 BLOB brute-force search for an older index. The `EmbeddingPhase` also

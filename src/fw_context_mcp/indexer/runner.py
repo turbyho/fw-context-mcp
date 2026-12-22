@@ -19,6 +19,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Collection, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -86,6 +87,7 @@ from .db import (
     rebuild_fts,
     release_files,
     release_ref_producer,
+    renew_embeddings,
     replace_file_data,
     settle_stale_files,
     skip_form,
@@ -1188,6 +1190,7 @@ def run(
     llm_config=None,
     cache_server_config=None,
     force: bool = False,
+    force_since: str | None = None,
     force_llm_since: str | None = None,
     context_choice: ContextChoice | None = None,
     config_header: str = "",
@@ -1246,6 +1249,10 @@ def run(
         llm_config: Configuration dataclass for Ollama connection (URL,
             model names, enabled flag).  Required when any ``index_*`` or
             ``analyze_*`` option is enabled.
+        force_since: The time of the command of a *force* run (UTC,
+            ``YYYY-MM-DD HH:MM:SS``).  The embeddings that the command made
+            for an earlier build since then are new, and a build with the
+            same code takes them.  None: the time of the start of this run.
         force_llm_since: ``fw-context index --force-llm``: the time of the
             command (UTC, ``YYYY-MM-DD HH:MM:SS``).  The LLM analysis of
             each symbol is made again, and an analysis of the caches from
@@ -1637,6 +1644,12 @@ def run(
     # this run stashes the vectors of its own re-parse.
     with write_lock(db_path.parent, timeout=120.0), transaction(conn):
         clear_embedding_stash(conn)
+        # Before the first unit: its re-parse deletes the vectors of its
+        # symbols.  A forced run that stopped before the embedding step let
+        # the next run copy the old vectors of another build in their place.
+        # Without embeddings, the command says nothing about them.
+        if force and index_embeddings:
+            renew_embeddings(conn, force_since or datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"))
         # A version without the record of the shadowed symbols stored a unit:
         # ownership.complete is empty, and the record starts from nothing.
         ensure_owner_tables(conn)

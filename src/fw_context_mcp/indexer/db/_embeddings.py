@@ -559,6 +559,10 @@ def _stash(conn: sqlite3.Connection, column: Literal["s.file_id", "s.id"], ids: 
     """Copy the embeddings of the symbols whose *column* is in *ids* into the stash.
 
     *column* is one of two fixed names, never input: ``s.file_id`` or ``s.id``.
+
+    A vector from before the last forced run stays out
+    (:func:`renew_embeddings`): the symbol that takes a vector back stores it
+    with a new time, and the old vector then looked like a new one.
     """
     if column not in ("s.file_id", "s.id"):
         raise ValueError(f"no stash by {column!r}")
@@ -566,6 +570,7 @@ def _stash(conn: sqlite3.Connection, column: Literal["s.file_id", "s.id"], ids: 
         return
     for statement in _STASH_TABLE:
         conn.execute(statement)
+    since = _renewed_since(conn)
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
         placeholders = ",".join("?" * len(chunk))
@@ -574,8 +579,8 @@ def _stash(conn: sqlite3.Connection, column: Literal["s.file_id", "s.id"], ids: 
                     (model, content_hash, is_project, donor_id, chunk_index, embedding)
                 SELECT e.model, e.content_hash, s.is_project, e.symbol_id, e.chunk_index, e.embedding
                 FROM embeddings e JOIN symbols s ON s.id = e.symbol_id
-                WHERE {column} IN ({placeholders}) AND e.content_hash != ''""",  # noqa: S608 — a fixed column and placeholders only
-            chunk,
+                WHERE {column} IN ({placeholders}) AND e.content_hash != '' AND e.updated_at >= ?""",  # noqa: S608 — a fixed column and placeholders only
+            (*chunk, since),
         )
 
 
@@ -592,18 +597,97 @@ def take_stashed_embeddings(
     """
     if not keys or not _table_exists(conn, "embedding_stash"):
         return {}
+    return _whole_donors(conn, keys, """
+        SELECT content_hash, is_project, donor_id, chunk_index, embedding
+        FROM embedding_stash WHERE model = ? AND content_hash IN ({marks})""", (model,))
+
+
+def renew_embeddings(conn: sqlite3.Connection, since: str) -> None:
+    """Record that each vector from before *since* (UTC, ``YYYY-MM-DD HH:MM:SS``) gives no vector to another symbol.
+
+    ``fw-context index --force`` promises a new vector for each symbol, for
+    example after new weights of a model under the same name.  The vectors
+    that it did not reach (a run that stopped, or one variant only) look like
+    the new ones: the model and the hash are equal.  Without this time, a
+    later run copied them into the build that had lost its old vectors.
+
+    The last command wins, also with an earlier time: a command that ran
+    while the clock was ahead would otherwise stop each reuse until the clock
+    comes to its time.
+
+    The time stays: a vector that a later run stores comes from the model or
+    from a vector after this time, thus it is new too.  This holds for the
+    stash also (:func:`_stash`): a symbol with an old vector gets a new one
+    when a run parses its file again.  The table is created when first used,
+    for the reason that the stash table gives.
+    """
+    conn.execute("CREATE TABLE IF NOT EXISTS embeddings_renewed (id INTEGER PRIMARY KEY CHECK (id = 1), since TEXT NOT NULL)")
+    conn.execute(
+        "INSERT INTO embeddings_renewed (id, since) VALUES (1, ?) "
+        "ON CONFLICT(id) DO UPDATE SET since = excluded.since",
+        (since,),
+    )
+
+
+def _renewed_since(conn: sqlite3.Connection) -> str:
+    """Return the time of :func:`renew_embeddings`, or an empty text, which is before each time."""
+    if not _table_exists(conn, "embeddings_renewed"):
+        return ""
+    row = conn.execute("SELECT since FROM embeddings_renewed").fetchone()
+    return row[0] if row is not None else ""
+
+
+def embeddings_of_equal_symbols(
+    conn: sqlite3.Connection, model: str, keys: set[StashKey],
+) -> dict[StashKey, list[tuple[int, bytes]]]:
+    """Return the chunks ``[(chunk_index, blob)]`` of one stored symbol for each key, from any build of the database.
+
+    WHY other builds: the variants and the images of a project compile
+    mostly the same SDK, and a change of one ``-D`` makes a new build of the
+    same code.  The text of a symbol is then equal, and only its row is new.
+    Measured on two projects with variants: 51 % and 69 % of the stored
+    vectors were copies that the model had made again.
+
+    A vector from before the last forced run is left out
+    (:func:`renew_embeddings`).  A donor serves only with all its chunks, as
+    in :func:`take_stashed_embeddings`.
+    """
+    if not keys or not _table_exists(conn, "embeddings"):
+        return {}
+    ensure_content_index(conn)
+    return _whole_donors(conn, keys, """
+        SELECT e.content_hash, s.is_project, e.symbol_id, e.chunk_index, e.embedding
+        FROM embeddings e JOIN symbols s ON s.id = e.symbol_id
+        WHERE e.model = ? AND e.updated_at >= ? AND e.content_hash IN ({marks})""", (model, _renewed_since(conn)))
+
+
+def ensure_content_index(conn: sqlite3.Connection) -> None:
+    """Create the index that finds a vector by its content when it is not there.
+
+    WHY: a row of ``embeddings`` holds a vector of some KB, thus a scan of the
+    table reads the whole of it (hundreds of MB).  When first used and not in
+    ``_SCHEMA``: the index of an older version gets it without a migration.
+    """
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_embeddings_content ON embeddings(content_hash)")
+
+
+def _whole_donors(
+    conn: sqlite3.Connection, keys: set[StashKey], query: str, parameters: tuple[str, ...],
+) -> dict[StashKey, list[tuple[int, bytes]]]:
+    """Return the chunks of the donor with the lowest id for each key, from the rows of *query*.
+
+    *query* is one of the texts of this module.  It takes *parameters* and
+    then the hashes at ``{marks}``, and it gives the hash, ``is_project``, the
+    id of the donor, the chunk index and the vector.
+    """
+    model = parameters[0]
     hashes = sorted({content_hash for _, content_hash, _ in keys})
     # {key: {donor_id: [(chunk_index, blob)]}}
     by_key: dict[StashKey, dict[int, list[tuple[int, bytes]]]] = {}
     for start in range(0, len(hashes), 500):
         chunk = hashes[start:start + 500]
-        placeholders = ",".join("?" * len(chunk))
-        for row in conn.execute(
-            f"""SELECT content_hash, is_project, donor_id, chunk_index, embedding
-                FROM embedding_stash
-                WHERE model = ? AND content_hash IN ({placeholders})""",  # noqa: S608 — placeholders only
-            (model, *chunk),
-        ):
+        marks = ",".join("?" * len(chunk))
+        for row in conn.execute(query.format(marks=marks), (*parameters, *chunk)):
             key = (model, row[0], row[1])
             if key in keys:
                 by_key.setdefault(key, {}).setdefault(row[2], []).append((row[3], row[4]))

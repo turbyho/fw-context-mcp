@@ -13,7 +13,7 @@ from unittest import mock
 
 import pytest
 
-from fw_context_mcp.indexer._embedding import _build_embeddings, _take_from_stash
+from fw_context_mcp.indexer._embedding import _build_embeddings, _reuse_vectors
 from fw_context_mcp.indexer.db import (
     clear_embedding_stash,
     purge_file_records,
@@ -144,7 +144,7 @@ def test_a_vector_of_another_dimension_is_not_taken(populated_db, tmpdir):
         "docstring, summary, source, is_project FROM symbols WHERE usr = 'u_foo'"
     ).fetchall()
 
-    left = _take_from_stash(conn, rows, f"{fake.name}:desc-v5", CONFIG, fake.dim * 2, tmpdir)
+    left = _reuse_vectors(conn, rows, f"{fake.name}:desc-v5", CONFIG, fake.dim * 2, tmpdir)
 
     assert [row["id"] for row in left] == [row["id"] for row in rows]
 

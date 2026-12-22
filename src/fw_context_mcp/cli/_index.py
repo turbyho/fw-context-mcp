@@ -32,6 +32,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1374,6 +1375,9 @@ def _build_run_kwargs(
         cache_server_config=cs_config,
         config_header=cfg.index.config_header,
         force=args.force,
+        # One time for all builds of the command: a later build takes the
+        # embeddings that the command made for an earlier one.
+        force_since=datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S") if args.force else None,
         force_llm_since=None,
         # A manual run measures the context of the analysis, one time for its
         # builds; the background reindex takes the stored calibration.
