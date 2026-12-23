@@ -283,13 +283,13 @@ def test_a_failed_parse_of_a_reader_keeps_the_row_of_the_header(project: Project
     project.index()
     assert project.text("h.h") == header
     project.write({"a.c": _includer("a", 2)}, listings)
-    fill = runner._build_filtered_file_content
+    texts_of_unit = runner.texts_of_unit
 
-    def failing(conn, unit, *args, **kwargs):
-        return (0, []) if unit.file.name == "b.c" else fill(conn, unit, *args, **kwargs)
+    def failing(unit, *args, **kwargs):
+        return None if unit.file.name == "b.c" else texts_of_unit(unit, *args, **kwargs)
 
     with project.monkeypatch.context() as patch:
-        patch.setattr(runner, "_build_filtered_file_content", failing)
+        patch.setattr(runner, "texts_of_unit", failing)
         project.index()
         assert project.text("h.h") == header
     project.index()

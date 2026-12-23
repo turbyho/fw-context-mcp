@@ -50,6 +50,7 @@ from ._postprocess import (
     _run_postprocess,
     full_text_is_damaged,
 )
+from ._prepare import texts_of_unit
 from ._unit_processor import (
     UnitDecision,
     _handle_unchanged,
@@ -106,7 +107,7 @@ from .db import (
     write_lock,
 )
 from .manifest import fatal_fields
-from .ops import _build_filtered_file_content, _normalize_file_path
+from .ops import _normalize_file_path, store_texts
 
 if TYPE_CHECKING:
     from ._usr import TypeDecisions
@@ -765,15 +766,17 @@ def _store_units_again(
     for index in indexes:
         unit, decision = units[index], decisions[index]
         skip = frozenset(skip_form(files_claimed_before(ownership, decision.key, unit.language), project_root))
-        status, parsed, timing, _ = _parse_unit(unit, index_refs, set(skip), decision.hashes, types)
+        status, prepared, timing, _ = _parse_unit(
+            unit, index_refs, set(skip), decision.hashes, types, project_root, build_dir_patterns,
+        )
         headers = None
         if status == "updated":
             with write_lock(db_path.parent, timeout=120.0):
                 status, _, _, _, headers = _process_unit(
                     unit, config_hash, project_root, vendor_patterns, project_patterns, index_refs,
-                    db_path, existing_files, conn=conn, pre_parsed=parsed, parse_timing=timing,
+                    db_path, existing_files, conn=conn, prepared=prepared, parse_timing=timing,
                     hashes=decision.hashes, build_dir_patterns=build_dir_patterns,
-                    skip_files=skip or None, listing=decision.key,
+                    listing=decision.key,
                 )
         if status != "updated":
             # The unit keeps its rows, as in the loop: the marks of the stale
@@ -792,8 +795,8 @@ def _store_units_again(
             reparsed_tus[index] = decision.hashes[0]
             # This parse replaces the one of the loop, also its result.
             fatal_listings.pop(index, None)
-            if parsed is not None and parsed.parse_fatal:
-                fatal_listings[index] = fatal_fields(parsed)
+            if prepared is not None and prepared.result.parse_fatal:
+                fatal_listings[index] = fatal_fields(prepared.result)
     return stored, failed
 
 
@@ -1056,18 +1059,21 @@ def _settle_texts(
     ownership = load_ownership(conn, config_hash)
 
     def write_texts(index: int, paths: set[str]) -> tuple[int, bool]:
-        """Run the content pass of the listing at *index* for *paths*.
+        """Store the text that the listing at *index* gives to each of *paths*.
 
-        Returns the count of the stored texts, and False when the parse
-        failed: the pass then names no header.
+        Returns the count of the stored texts, and False when the parse failed.
         """
         unit, decision = units[index], decisions[index]
         skip = skip_form(files_claimed_before(ownership, decision.key, unit.language), project_root)
-        filled, headers = _build_filtered_file_content(
-            conn, unit, config_hash, project_root, build_dir_patterns=build_dir_patterns,
-            skip_files=frozenset(skip) or None, refresh_paths=paths,
+        texts = texts_of_unit(
+            unit, project_root, skip_files=skip, build_dir_patterns=build_dir_patterns, only=paths,
         )
-        return filled, bool(headers)
+        if texts is None:
+            return 0, False
+        return store_texts(
+            conn, config_hash, project_root, unit.file.resolve(), texts,
+            refresh_paths=paths, build_dir_patterns=build_dir_patterns,
+        ), True
 
     # The last listing of each source file: its store comes last in a full run.
     own_unit = {decision.key[0]: index for index, decision in enumerate(decisions)}
@@ -1835,10 +1841,10 @@ def run(
         decision = decisions[i]
         hashes = decision.hashes
         if decision.unchanged:
-            check_status, parsed_data, parse_timing = "unchanged", None, None
+            check_status, prepared, parse_timing = "unchanged", None, None
         else:
-            check_status, parsed_data, parse_timing, _ = _parse_unit(
-                unit, index_refs, skip_files, hashes, odr_decisions,
+            check_status, prepared, parse_timing, _ = _parse_unit(
+                unit, index_refs, skip_files, hashes, odr_decisions, project_root, build_dir_patterns,
             )
 
         # Snapshot the skip set BEFORE folding in this TU's own files.
@@ -1849,8 +1855,8 @@ def run(
         # headers entirely and leave files.content empty.
         skip_before = frozenset(skip_files) if skip_files else None
 
-        if parsed_data is not None and hasattr(parsed_data, 'newly_seen_files'):
-            skip_files.update(parsed_data.newly_seen_files)
+        if prepared is not None:
+            skip_files.update(prepared.result.newly_seen_files)
         elif decision.unchanged:
             # Not parsed: the files that it claimed in the last run stay its
             # own, at the same position as in a full run.
@@ -1873,7 +1879,7 @@ def run(
             log.info("[%d/%d] %s: %s", processed, len(units), fname, result["status"])
             continue
 
-        if check_status == "skipped":
+        if prepared is None:  # the parse failed
             skipped += 1
             failed_tus.add(_normalize_file_path(str(unit.file.resolve()), project_root))
             log.info("[%d/%d] %s: skipped", processed, len(units), fname)
@@ -1900,11 +1906,10 @@ def run(
                 db_path,
                 existing_files,
                 conn=conn,
-                pre_parsed=parsed_data,
+                prepared=prepared,
                 parse_timing=parse_timing,
                 hashes=hashes,
                 build_dir_patterns=build_dir_patterns,
-                skip_files=skip_before,
                 listing=decision.key,
             )
             if status == "updated":
@@ -1918,8 +1923,8 @@ def run(
                 # Only a re-parsed TU may refresh its manifest entry — its
                 # symbols now match the headers it just read.
                 reparsed_tus[i] = hashes[0]
-                if parsed_data is not None and parsed_data.parse_fatal:
-                    fatal_listings[i] = fatal_fields(parsed_data)
+                if prepared.result.parse_fatal:
+                    fatal_listings[i] = fatal_fields(prepared.result)
                 # An empty list too: a TU with no recorded header still gets
                 # its entry, with its source hash.  Without one, the entry of
                 # the preliminary manifest stayed, with an empty source hash,
@@ -1948,8 +1953,8 @@ def run(
                 conn.commit()
 
         claimed = (
-            {_normalize_file_path(path, project_root) for path in parsed_data.newly_seen_files}
-            if status == "updated" and parsed_data is not None else None
+            {_normalize_file_path(path, project_root) for path in prepared.result.newly_seen_files}
+            if status == "updated" else None
         )
         _settle_claims(
             i, decisions, claimed, ownership, awaiting, skip_files,

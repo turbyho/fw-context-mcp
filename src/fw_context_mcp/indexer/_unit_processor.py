@@ -62,6 +62,7 @@ except ImportError:
     TranslationUnitLoadError = RuntimeError  # clang not available — use fallback
 
 from ..utils import SAFE_EXCEPT, compute_source_hash, is_fatal
+from ._prepare import texts_of_unit
 from .config_hash import compute_flags_hash
 from .db import (
     UnitKey,
@@ -71,9 +72,10 @@ from .db import (
     transaction,
     write_lock,
 )
-from .ops import _build_filtered_file_content, _normalize_file_path, store_symbols_for_unit
+from .ops import _normalize_file_path, store_symbols_for_unit, store_texts
 
 if TYPE_CHECKING:
+    from ._prepare import PreparedUnit
     from ._usr import TypeDecisions
 
 log = logging.getLogger(__name__)
@@ -235,11 +237,12 @@ def decide_units(
 
 def _parse_unit(
     unit, index_refs, skip_files: set[str] | None, hashes: tuple[str, str], decisions: TypeDecisions,
+    project_root: Path, build_dir_patterns: list[str] | None,
 ):
     """Parse a unit that :func:`decide_units` did not find unchanged.
 
     Does NOT write to the database — the caller is responsible for
-    acquiring ``write_lock`` and calling ``_process_unit(pre_parsed=...)``
+    acquiring ``write_lock`` and calling ``_process_unit(prepared=...)``
     to persist the result.
 
     *decisions* are the decisions of the build about the places of the
@@ -247,19 +250,20 @@ def _parse_unit(
 
     Returns:
         * ``("skipped", None, None, None)`` — parse failed.
-        * ``("updated", parsed, (t_start, t_end), hashes)`` — parsed
-          successfully, ready for ``_process_unit(pre_parsed=parsed)``.
+        * ``("updated", prepared, (t_start, t_end), hashes)`` — parsed
+          successfully, ready for ``_process_unit(prepared=prepared)``.
     """
-    from .symbols import extract_all
+    from ._prepare import prepare_unit
 
     t_parse_start = time.monotonic()
     try:
-        parsed = extract_all(
+        prepared = prepare_unit(
             unit,
+            project_root,
             with_refs=index_refs,
-            return_tu=True,
             skip_files=skip_files,
             decisions=decisions,
+            build_dir_patterns=build_dir_patterns,
         )
     except sqlite3.Error:
         log.error("Fatal DB error parsing %s — stopping indexer", unit.file.name)
@@ -285,7 +289,7 @@ def _parse_unit(
         log.warning("skip TU %s: %s", unit.file.name, exc)
         return ("skipped", None, None, None)
     t_parse_end = time.monotonic()
-    return ("updated", parsed, (t_parse_start, t_parse_end), hashes)
+    return ("updated", prepared, (t_parse_start, t_parse_end), hashes)
 
 
 def _unchanged_entry(
@@ -341,11 +345,10 @@ def _process_unit(
     lock=None,
     conn=None,
     *,
-    pre_parsed,
+    prepared: PreparedUnit,
     parse_timing=(0.0, 0.0),
     hashes: tuple[str, str] | None = None,
     build_dir_patterns=None,
-    skip_files: frozenset[str] | None = None,
     listing: UnitKey | None = None,
 ):
     """Store one translation unit that :func:`_parse_unit` parsed.
@@ -357,10 +360,10 @@ def _process_unit(
     intra-process synchronization).  When *lock* is ``None``, the caller
     is responsible for serialisation (sequential path with fcntl wrap).
 
-    The caller decided and parsed (*pre_parsed*), thus the lock is only
+    The caller decided and parsed (*prepared*), thus the lock is only
     held for the DB write.  *parse_timing* provides the ``(t_start,
     t_end)`` values for the summary statistics.  This function had its own
-    decision and parse for a call without *pre_parsed*, by the file time;
+    decision and parse for a call without a result, by the file time;
     only tests used it.
 
     All TUs are indexed — no exclusion filtering.
@@ -383,7 +386,7 @@ def _process_unit(
             caller manages its lifecycle (open once per worker thread,
             close after all TUs).  When ``None``, a connection is opened
             and closed for this call.
-        pre_parsed: The result of ``extract_all()`` for this unit.
+        prepared: The result of :func:`_parse_unit` for this unit.
         parse_timing: ``(t_start, t_end)`` tuple from the caller's
             ``time.monotonic()`` measurements around the parse step.
         hashes: ``(source_hash, flags_hash)`` of the listing, for its
@@ -399,7 +402,6 @@ def _process_unit(
         header files (empty list for skipped).
     """
 
-    parsed = pre_parsed
     t_parse_start, t_parse_end = parse_timing
 
     # Resolve connection: caller-supplied or own.
@@ -429,11 +431,10 @@ def _process_unit(
                     vendor_patterns=vendor_patterns,
                     project_patterns=project_patterns,
                     index_refs=index_refs,
-                    pre_parsed=parsed,
+                    prepared=prepared,
                     existing_files=existing_files,
                     hashes=hashes,
                     build_dir_patterns=build_dir_patterns,
-                    skip_files=skip_files,
                     listing=listing,
                 )
             t_write_end = time.monotonic()
@@ -547,13 +548,15 @@ def _handle_unchanged(
             renew_unit_row(conn, file_id, mtime, source_hash, flags_hash)
             if not skip_header_pass:
                 # Fill ifdef-filtered file content via tokenization
-                fc, hdrs = _build_filtered_file_content(
-                    conn, unit, config_hash, project_root, build_dir_patterns=build_dir_patterns,
-                    skip_files=skip_files,
+                texts = texts_of_unit(
+                    unit, project_root, skip_files=skip_files, build_dir_patterns=build_dir_patterns,
                 )
-                content_filled = fc
-                if hdrs:
-                    headers = hdrs
+                if texts is not None:
+                    content_filled = store_texts(
+                        conn, config_hash, project_root, unit.file.resolve(), texts,
+                        build_dir_patterns=build_dir_patterns,
+                    )
+                    headers = texts.headers or None
 
     return {
         "file_id": file_id,

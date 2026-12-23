@@ -2607,7 +2607,7 @@ def _reindex_parse_and_store(
     """Parse one or more translation units with libclang and store their symbols.
 
     Steps:
-    1. Call ``extract_all`` for each TU — this invokes libclang to parse
+    1. Call ``prepare_unit`` for each TU — this invokes libclang to parse
        the file with the compiler flags from compile_commands.json.  The
        TUs are parsed in the order of the index run, and each parse skips
        the files that an earlier listing owns (*ownership*, see
@@ -2623,6 +2623,7 @@ def _reindex_parse_and_store(
     ``symbols_updated``, ``elapsed_s``, and optionally ``skipped_tus``.
     """
     from ...indexer._odr import load_type_decisions
+    from ...indexer._prepare import PreparedUnit, prepare_unit
     from ...indexer._unit_processor import TranslationUnitLoadError
     from ...indexer.compile_commands import CompilationUnit as TU
     from ...indexer.db import (
@@ -2637,10 +2638,6 @@ def _reindex_parse_and_store(
     )
     from ...indexer.db import write_lock as db_write_lock
     from ...indexer.ops import _normalize_file_path, store_symbols_for_unit
-    from ...indexer.symbols import (
-        ExtractionResult,
-        extract_all,
-    )
     from ...utils import SAFE_EXCEPT, is_db_exception, is_fatal
 
     config_hash = cfg_data["config_hash"]
@@ -2669,16 +2666,10 @@ def _reindex_parse_and_store(
     # Parsing is CPU-bound and does not touch the database — doing it
     # outside the lock minimises contention.
     #
-    # return_tu: the store takes from the TU the lines that the preprocessor
-    # skipped and the text that the parse read, with its hash.  Without it,
-    # the stored bodies kept their inactive #if branches, and each row kept
-    # the hash of the text before the edit.  The TUs of one call are few:
-    # the listings of one source file, or one unit for a header.
-    #
     # skip_files: the files of the listings before this one, as in the
     # index run.  A listing that is parsed here gets its claims from this
     # parse, thus its claims of the last run do not count.
-    parsed_units: list[tuple[TU, ExtractionResult]] = []
+    parsed_units: list[tuple[TU, PreparedUnit]] = []
     # For each parsed unit: its key and its skip set in the form of
     # extract_all.
     unit_claims: list[tuple[tuple[str, str], frozenset[str] | None]] = []
@@ -2695,12 +2686,13 @@ def _reindex_parse_and_store(
         before = files_claimed_before(ownership, key, unit.language, exclude=reparsed_keys)
         skip = frozenset(skip_form(before, root) | seen_this_call) or None
         try:
-            parsed = extract_all(
-                unit, with_refs=cfg_refs, return_tu=True, skip_files=skip, decisions=type_decisions,
+            prepared = prepare_unit(
+                unit, root, with_refs=cfg_refs, skip_files=skip, decisions=type_decisions,
+                build_dir_patterns=None,
             )
-            parsed_units.append((unit, parsed))
+            parsed_units.append((unit, prepared))
             unit_claims.append((key, skip))
-            seen_this_call.update(parsed.newly_seen_files or ())
+            seen_this_call.update(prepared.result.newly_seen_files)
         except (*SAFE_EXCEPT, TranslationUnitLoadError) as exc:
             if is_fatal(exc):
                 raise
@@ -2741,11 +2733,11 @@ def _reindex_parse_and_store(
                 return 0, {"error": f"Cannot write the marker of the run, thus no row was stored: {exc}"}
             # The header records of each store, for the manifest below:
             # their hashes are the ones of the text that the parse read.
-            unit_headers: list[list[dict] | None] = []
+            unit_headers: list[list[dict]] = []
             # The parsed units that keep a file which they no longer claim:
             # the next index run must parse them (see below).
             keeps_lost_files: set[int] = set()
-            for index, ((unit, parsed), (key, skip)) in enumerate(
+            for index, ((unit, prepared), (key, skip)) in enumerate(
                 zip(parsed_units, unit_claims, strict=True)
             ):
                 with transaction(conn):
@@ -2754,8 +2746,7 @@ def _reindex_parse_and_store(
                         vendor_patterns=vendor_patterns,
                         project_patterns=project_patterns_list,
                         index_refs=cfg_refs,
-                        pre_parsed=parsed,
-                        skip_files=skip,
+                        prepared=prepared,
                         listing=key,
                     )
                     total_symbols += syms_added
@@ -2769,7 +2760,7 @@ def _reindex_parse_and_store(
                     # not hold a source file without a cursor: another unit
                     # can include that file and compile its code.
                     claimed = {
-                        _normalize_file_path(path, root) for path in parsed.newly_seen_files or ()
+                        _normalize_file_path(path, root) for path in prepared.result.newly_seen_files
                     }
                     # A file in the skip set has an earlier owner: a
                     # listing before this one, or one parsed in this call.
@@ -2874,7 +2865,7 @@ def _entries_for_listings(entries: list[dict], listings: list[tuple[str, str]]) 
 
 def _update_manifest_after_reindex(
     parsed_units: list,
-    unit_headers: list[list[dict] | None],
+    unit_headers: list[list[dict]],
     root: Path,
     db_dir: Path,
     config_hash: str,
@@ -2936,7 +2927,6 @@ def _update_manifest_after_reindex(
     """
     try:
         from ...indexer._manifest_updater import mark_pending_units
-        from ...indexer._parsed_text import file_of_parse, parsed_hash
         from ...indexer.config_hash import compute_flags_hash
         from ...indexer.manifest import (
             _intern_arguments,
@@ -2976,7 +2966,7 @@ def _update_manifest_after_reindex(
             # The entry of each unit that this call stored.
             stored_entries: list[int] = []
             listings: list[tuple[str, str]] = []
-            for unit, _parsed in parsed_units:
+            for unit, _prepared in parsed_units:
                 rel = index_key(unit.file, root)
                 flags = (
                     compute_flags_hash(unit.raw_entry, transient_defines=transient_defines)
@@ -2984,14 +2974,9 @@ def _update_manifest_after_reindex(
                 )
                 listings.append((rel, flags))
             slots = _entries_for_listings(manifest_data.get("entries", []), listings)
-            for index, ((unit, parsed), records, (tu_rel, flags_hash), slot) in enumerate(zip(
+            for index, ((unit, prepared), records, (tu_rel, flags_hash), slot) in enumerate(zip(
                 parsed_units, unit_headers, listings, slots, strict=True,
             )):
-                # A store without records parsed nothing: the entry keeps
-                # what it says, and its old source hash makes the next run
-                # parse the unit.
-                if records is None:
-                    continue
                 # Records go into a per-unit table and are merged by
                 # merge_header_records, so a header this re-parse is the first
                 # to see still contributes its hash to the manifest's shared
@@ -3003,17 +2988,14 @@ def _update_manifest_after_reindex(
                     [{**record, "generated": _is_generated_header(record["path"], bdp)} for record in records],
                     header_records,
                 )
-                # "" when the TU is gone: an entry without a source hash
-                # proves nothing, thus the next run parses the unit.
-                source_hash = (
-                    parsed_hash(parsed.tu, file_of_parse(parsed.tu, str(parsed.tu.spelling)))
-                    if parsed.tu is not None else ""
-                )
+                # "" when the parse gave no text of the file: an entry without
+                # a source hash proves nothing, thus the next run parses the unit.
+                source_hash = prepared.file_hashes.get(unit.file.resolve(), "")
                 if slot is not None:
                     update_entry(
                         manifest_data, slot, source_hash, headers, header_records,
                         flags_hash=flags_hash, arguments=unit.clang_args,
-                        fatal=fatal_fields(parsed),
+                        fatal=fatal_fields(prepared.result),
                     )
                     refreshed.add(slot)
                 else:
@@ -3031,7 +3013,7 @@ def _update_manifest_after_reindex(
                         "source_hash": source_hash,
                         "headers": headers,
                         "flags_hash": flags_hash,
-                        **fatal_fields(parsed),
+                        **fatal_fields(prepared.result),
                     })
                     refreshed.add(len(manifest_data["entries"]) - 1)
                 entry_index = slot if slot is not None else len(manifest_data["entries"]) - 1

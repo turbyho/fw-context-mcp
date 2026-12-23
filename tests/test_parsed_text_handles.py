@@ -29,9 +29,10 @@ def _fill_after(
     root: Path, header_dir: str, include_dir: str, header: str, change: Callable[[Path], None], toolchain: Toolchain,
 ) -> str:
     """Parse the unit, apply *change* to the header, run the content fill, return the stored header text."""
+    from fw_context_mcp.indexer._prepare import prepare_result
     from fw_context_mcp.indexer.compile_commands import parse as parse_cc
     from fw_context_mcp.indexer.db import open_db, transaction, upsert_build_config, upsert_file, upsert_project
-    from fw_context_mcp.indexer.ops import _build_filtered_file_content
+    from fw_context_mcp.indexer.ops import store_texts
     from fw_context_mcp.indexer.symbols import extract_all
 
     (root / header_dir).mkdir(parents=True, exist_ok=True)
@@ -44,8 +45,9 @@ def _fill_after(
     }])
 
     unit = next(iter(parse_cc(cc)))
-    tu = extract_all(unit, return_tu=True).tu
+    result = extract_all(unit, return_tu=True)
     change(header_path)
+    texts = prepare_result(unit, result, root).texts
 
     conn = open_db(root / "index.db")
     try:
@@ -57,7 +59,7 @@ def _fill_after(
             for rel in ("main.c", f"{header_dir}/h.h"):
                 upsert_file(conn, "ch", rel, "c", mtime=1.0)
         with transaction(conn):
-            _build_filtered_file_content(conn, unit, "ch", root, existing_tu=tu)
+            store_texts(conn, "ch", root, unit.file.resolve(), texts)
         row = conn.execute(
             "SELECT content FROM files WHERE config_hash='ch' AND path=?", (f"{header_dir}/h.h",),
         ).fetchone()
@@ -92,7 +94,7 @@ def test_a_file_that_the_parse_did_not_load_is_read_from_the_disk(tmp_path: Path
     parse did not load gets a handle, and no text of the parse.
     """
     from fw_context_mcp.indexer._parsed_text import file_of_parse, parsed_bytes
-    from fw_context_mcp.indexer.ops import _cached_read_lines, _clear_body_cache
+    from fw_context_mcp.indexer._prepare import _lines_of_file
     from fw_context_mcp.indexer.symbols import extract_all
 
     src = tmp_path / "main.c"
@@ -105,9 +107,8 @@ def test_a_file_that_the_parse_did_not_load_is_read_from_the_disk(tmp_path: Path
     # libclang knows a file on the disk by its name, but holds no text of it.
     assert parsed_bytes(tu, file_of_parse(tu, str(other))) is None
     assert file_of_parse(tu, str(tmp_path / "missing.h")) is None
-    _clear_body_cache()
-    assert _cached_read_lines(str(other), tu) == ["int other(void) { return 1; }\n"]
-    assert _cached_read_lines(str(tmp_path / "missing.h"), tu) is None
+    assert _lines_of_file(str(other), tu) == ["int other(void) { return 1; }\n"]
+    assert _lines_of_file(str(tmp_path / "missing.h"), tu) is None
 
 
 def test_a_header_cut_after_the_parse_keeps_its_comment_lines(tmp_path: Path, toolchain: Toolchain) -> None:

@@ -365,9 +365,9 @@ def test_a_definition_that_moves_in_its_file_gives_the_merge_of_a_full_run(root,
     parsed: list[str] = []
     parse = runner._parse_unit
 
-    def count(unit, index_refs, skip_files, hashes, decisions):
+    def count(unit, index_refs, skip_files, hashes, decisions, *rest):
         parsed.append(unit.file.name)
-        return parse(unit, index_refs, skip_files, hashes, decisions)
+        return parse(unit, index_refs, skip_files, hashes, decisions, *rest)
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(runner, "_parse_unit", count)
@@ -558,10 +558,10 @@ def test_a_file_that_changes_during_the_run_leaves_the_units_to_the_next_run(roo
     (root / "impl.cpp").write_text(IMPL.format(header="proj/p.h"), encoding="utf-8")
     parse = runner._parse_unit
 
-    def edit_before_the_second_parse(unit, index_refs, skip_files, hashes, decisions):
+    def edit_before_the_second_parse(unit, index_refs, skip_files, hashes, decisions, *rest):
         if decisions.merged:
             (root / "proj" / "p.h").write_text(PARSER.replace("class Parser", "class Other"), encoding="utf-8")
-        return parse(unit, index_refs, skip_files, hashes, decisions)
+        return parse(unit, index_refs, skip_files, hashes, decisions, *rest)
 
     monkeypatch.setattr(runner, "_parse_unit", edit_before_the_second_parse)
     late = _run(root)
@@ -614,10 +614,10 @@ def test_a_unit_whose_rows_hold_no_place_of_the_merge_is_not_parsed_again(root, 
     parsed: list[str] = []
     parse = runner._parse_unit
 
-    def record(unit, index_refs, skip_files, hashes, decisions):
+    def record(unit, index_refs, skip_files, hashes, decisions, *rest):
         if decisions.merged:
             parsed.append(unit.file.name)
-        return parse(unit, index_refs, skip_files, hashes, decisions)
+        return parse(unit, index_refs, skip_files, hashes, decisions, *rest)
 
     monkeypatch.setattr(runner, "_parse_unit", record)
     db_path = _run(root)
@@ -673,16 +673,16 @@ def test_a_pending_unit_whose_second_parse_fails_again_stays_pending(root, monke
     parse = runner._parse_unit
     calls: list[str] = []
 
-    def fail_second_parse_of_user(unit, index_refs, skip_files, hashes, decisions):
+    def fail_second_parse_of_user(unit, index_refs, skip_files, hashes, decisions, *rest):
         calls.append(unit.file.name)
         if unit.file.name == "user.cpp" and calls.count("user.cpp") == 2:
             return ("skipped", None, None, None)
-        return parse(unit, index_refs, skip_files, hashes, decisions)
+        return parse(unit, index_refs, skip_files, hashes, decisions, *rest)
 
-    def fail_with_marks(unit, index_refs, skip_files, hashes, decisions):
+    def fail_with_marks(unit, index_refs, skip_files, hashes, decisions, *rest):
         if decisions.merged and unit.file.name == "user.cpp":
             return ("skipped", None, None, None)
-        return parse(unit, index_refs, skip_files, hashes, decisions)
+        return parse(unit, index_refs, skip_files, hashes, decisions, *rest)
 
     (root / "impl.cpp").write_text(IMPL.format(header="proj/p.h"), encoding="utf-8")
     monkeypatch.setattr(runner, "_parse_unit", fail_with_marks)
@@ -716,11 +716,11 @@ def test_a_unit_that_failed_in_the_loop_is_not_parsed_by_the_merge(root, monkeyp
     calls: list[tuple[str, bool]] = []
     parse = runner._parse_unit
 
-    def fail_user_in_the_loop(unit, index_refs, skip_files, hashes, decisions):
+    def fail_user_in_the_loop(unit, index_refs, skip_files, hashes, decisions, *rest):
         calls.append((unit.file.name, bool(decisions.merged)))
         if unit.file.name == "user.cpp" and not decisions.merged:
             return ("skipped", None, None, None)
-        return parse(unit, index_refs, skip_files, hashes, decisions)
+        return parse(unit, index_refs, skip_files, hashes, decisions, *rest)
 
     monkeypatch.setattr(runner, "_parse_unit", fail_user_in_the_loop)
     stopped = _run(root)
@@ -904,10 +904,10 @@ def test_the_delete_of_a_build_removes_the_rows_of_each_table_of_the_places(root
     }, ["impl.cpp", "user.cpp", "x.cpp", "y.cpp"])
     parse = runner._parse_unit
 
-    def fail_second_parse(unit, index_refs, skip_files, hashes, decisions):
+    def fail_second_parse(unit, index_refs, skip_files, hashes, decisions, *rest):
         if decisions.merged and unit.file.name == "user.cpp":
             return ("skipped", None, None, None)
-        return parse(unit, index_refs, skip_files, hashes, decisions)
+        return parse(unit, index_refs, skip_files, hashes, decisions, *rest)
 
     monkeypatch.setattr(runner, "_parse_unit", fail_second_parse)
     db_path = _run(root)
@@ -1037,10 +1037,10 @@ def test_a_run_that_stops_after_the_decisions_leaves_the_units_pending(root, mon
     (root / "impl.cpp").write_text(IMPL.format(header="proj/p.h"), encoding="utf-8")
     parse = runner._parse_unit
 
-    def stop_at_the_second_parse(unit, index_refs, skip_files, hashes, decisions):
+    def stop_at_the_second_parse(unit, index_refs, skip_files, hashes, decisions, *rest):
         if decisions.merged:
             raise Stop
-        return parse(unit, index_refs, skip_files, hashes, decisions)
+        return parse(unit, index_refs, skip_files, hashes, decisions, *rest)
 
     monkeypatch.setattr(runner, "_parse_unit", stop_at_the_second_parse)
     with pytest.raises(Stop):

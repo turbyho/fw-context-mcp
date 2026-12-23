@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fw_context_mcp.indexer.ops import _read_body
+from fw_context_mcp.indexer._prepare import _read_body
 from fw_context_mcp.utils import compute_content_hash
 from fw_context_mcp.utils import read_file_lines as _read_file_lines
 

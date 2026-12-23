@@ -2076,7 +2076,7 @@ class TestFilesGeneratedColumn:
         source = inspect.getsource(ops._store_symbol_rows)
         # The is_project block runs between these two markers.
         start = source.index("# ── Compute is_project ──")
-        end = source.index("# ── Extract function body for definitions ──")
+        end = source.index("fid = file_id_cache[normalized_sym_file]")
         is_project_block = source[start:end]
 
         assert "build_dir_patterns" not in is_project_block, (

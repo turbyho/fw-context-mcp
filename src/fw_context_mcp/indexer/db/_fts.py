@@ -155,7 +155,7 @@ def rebuild_files_fts(conn: sqlite3.Connection) -> None:
     """Rebuild the files_fts FTS5 index from existing files.content.
 
     Uses the already-populated ``files.content`` column (ifdef-filtered by
-    ``_build_filtered_file_content`` during indexing).  Does NOT re-read
+    ``_prepare.py`` during indexing).  Does NOT re-read
     files from disk — the content in the DB is authoritative.
 
     Drops triggers first, recreates the FTS5 table, backfills from

@@ -293,14 +293,14 @@ class TestContentHashHelpers:
         assert read_file_lines("/nonexistent/path/file.c") is None
 
     def test_read_body_normal(self):
-        from fw_context_mcp.indexer.ops import _read_body
+        from fw_context_mcp.indexer._prepare import _read_body
 
         lines = ["a\n", "b\n", "c\n", "d\n", "e\n"]
         body = _read_body(lines, 2, 4, frozenset())
         assert body == "b\nc\nd\n"
 
     def test_read_body_invalid_range(self):
-        from fw_context_mcp.indexer.ops import _read_body
+        from fw_context_mcp.indexer._prepare import _read_body
 
         lines = ["a\n", "b\n"]
         assert _read_body(lines, 5, 6, frozenset()) == ""
@@ -400,7 +400,7 @@ class TestChangedHeaderRows:
             conn.close()
         assert rows == {}
 
-    def test_a_changed_header_is_listed_with_its_path(self, tmp_path: Path):
+    def test_a_changed_header_is_listed_with_its_hash(self, tmp_path: Path):
         from fw_context_mcp.indexer.ops import _changed_header_rows
         from fw_context_mcp.utils import compute_source_hash
 
@@ -411,10 +411,7 @@ class TestChangedHeaderRows:
             rows = _changed_header_rows(conn, "ch", root, [(str(hdr), digest)])
         finally:
             conn.close()
-        assert rows == {"src/api.h": (str(hdr), digest)}, (
-            "the absolute path rides along so the blank-out pass need not "
-            "rebuild it from the key"
-        )
+        assert rows == {"src/api.h": digest}
 
     def test_a_header_with_no_stored_hash_is_not_listed(self, tmp_path: Path):
         from fw_context_mcp.indexer.db import transaction
@@ -454,7 +451,7 @@ class TestChangedHeaderRows:
 class TestBlankOutInactiveFiles:
     """A header the parse read that produced no active line.
 
-    The content loop of _build_filtered_file_content skips an entry whose
+    The content loop of store_texts skips an entry whose
     line set is empty, thus it cannot refresh a header that holds nothing to
     read, and files.content kept the text from before the edit.
 
@@ -464,20 +461,23 @@ class TestBlankOutInactiveFiles:
     """
 
     @staticmethod
-    def _disk_tu(monkeypatch):
-        """Return a stand-in for a TU whose parsed text is the text on the disk now.
+    def _texts(*headers: Path, has_code: bool = False) -> dict:
+        """The texts of a parse that read *headers* as they are on the disk now.
 
         These tests pin which header the pass may touch, and need no
         libclang.  The source of the text is pinned by the tests of
         ``TestTheDecisionIsByHash`` that save a header during a run.
         """
-        from types import SimpleNamespace
+        from fw_context_mcp.indexer._prepare import FileText
+        from fw_context_mcp.utils import compute_source_hash
 
-        from fw_context_mcp.indexer import ops
-
-        monkeypatch.setattr(ops, "parsed_bytes", lambda tu, cx_file: Path(cx_file).read_bytes())
-        monkeypatch.setattr(ops, "file_of_parse", lambda tu, name: name)
-        return SimpleNamespace()
+        return {
+            f"src/{header.name}": FileText(
+                path=header, source_hash=compute_source_hash(header), content=None,
+                line_count=len(header.read_text(encoding="utf-8").splitlines()), has_code=has_code,
+            )
+            for header in headers
+        }
 
     @staticmethod
     def _project(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
@@ -518,7 +518,7 @@ class TestBlankOutInactiveFiles:
         return root, db_path, changed, unchanged
 
     @staticmethod
-    def _changed(conn, root: Path, *headers: Path) -> dict:
+    def _changed(conn, root: Path, *headers: Path) -> dict[str, str]:
         from fw_context_mcp.indexer.ops import _changed_header_rows
         from fw_context_mcp.utils import compute_source_hash
 
@@ -526,7 +526,7 @@ class TestBlankOutInactiveFiles:
             conn, "ch", root, [(str(h), compute_source_hash(h)) for h in headers]
         )
 
-    def test_a_changed_header_loses_its_stale_text(self, tmp_path: Path, monkeypatch):
+    def test_a_changed_header_loses_its_stale_text(self, tmp_path: Path):
         from fw_context_mcp.indexer.db import open_db, transaction
         from fw_context_mcp.indexer.ops import _blank_out_inactive_files
 
@@ -539,8 +539,7 @@ class TestBlankOutInactiveFiles:
             rows = self._changed(conn, root, changed, unchanged)
             with transaction(conn):
                 count = _blank_out_inactive_files(
-                    conn, "ch", root, rows, set(), set(), None,
-                    tu=self._disk_tu(monkeypatch), skip_files=None,
+                    conn, "ch", rows, set(), self._texts(changed, unchanged), None,
                 )
             stored = {
                 r["path"]: r["content"]
@@ -560,7 +559,7 @@ class TestBlankOutInactiveFiles:
             "a header whose hash still matches must not be rewritten"
         )
 
-    def test_a_changed_header_with_active_code_is_left_alone(self, tmp_path: Path, monkeypatch):
+    def test_a_changed_header_with_active_code_is_left_alone(self, tmp_path: Path):
         """The regression this pass was blanking.
 
         A header can change AND still hold code.  The parse then sees active
@@ -583,8 +582,7 @@ class TestBlankOutInactiveFiles:
             rows = self._changed(conn, root, changed)
             with transaction(conn):
                 count = _blank_out_inactive_files(
-                    conn, "ch", root, rows, set(), {"src/changed.h"}, None,
-                    tu=self._disk_tu(monkeypatch), skip_files=None,
+                    conn, "ch", rows, set(), self._texts(changed, has_code=True), None,
                 )
             content = conn.execute(
                 "SELECT content FROM files WHERE config_hash='ch' AND path='src/changed.h'"
@@ -598,7 +596,7 @@ class TestBlankOutInactiveFiles:
             "produced none, whatever the content loop then did with it"
         )
 
-    def test_a_path_the_content_loop_wrote_is_left_alone(self, tmp_path: Path, monkeypatch):
+    def test_a_path_the_content_loop_wrote_is_left_alone(self, tmp_path: Path):
         from fw_context_mcp.indexer.db import open_db, transaction
         from fw_context_mcp.indexer.ops import _blank_out_inactive_files
 
@@ -610,8 +608,7 @@ class TestBlankOutInactiveFiles:
             rows = self._changed(conn, root, changed)
             with transaction(conn):
                 count = _blank_out_inactive_files(
-                    conn, "ch", root, rows, {"src/changed.h"}, set(), None,
-                    tu=self._disk_tu(monkeypatch), skip_files=None,
+                    conn, "ch", rows, {"src/changed.h"}, self._texts(changed), None,
                 )
             content = conn.execute(
                 "SELECT content FROM files WHERE config_hash='ch' AND path='src/changed.h'"
@@ -624,7 +621,7 @@ class TestBlankOutInactiveFiles:
             "the content loop already put the current text there"
         )
 
-    def test_a_header_with_no_stored_hash_is_left_alone(self, tmp_path: Path, monkeypatch):
+    def test_a_header_with_no_stored_hash_is_left_alone(self, tmp_path: Path):
         """Without a stored hash there is nothing to compare against.
 
         An index written before source_hash was filled for every file would
@@ -644,8 +641,7 @@ class TestBlankOutInactiveFiles:
             rows = self._changed(conn, root, changed)
             with transaction(conn):
                 count = _blank_out_inactive_files(
-                    conn, "ch", root, rows, set(), set(), None,
-                    tu=self._disk_tu(monkeypatch), skip_files=None,
+                    conn, "ch", rows, set(), self._texts(changed), None,
                 )
             content = conn.execute(
                 "SELECT content FROM files WHERE config_hash='ch' AND path='src/changed.h'"
@@ -656,8 +652,8 @@ class TestBlankOutInactiveFiles:
         assert count == 0
         assert content == "int gone(void);\n"
 
-    def test_a_header_that_an_earlier_unit_owns_is_left_alone(self, tmp_path: Path, monkeypatch):
-        """A header in *skip_files* was walked by an earlier unit of this run.
+    def test_a_header_that_an_earlier_unit_owns_is_left_alone(self, tmp_path: Path):
+        """The texts of a parse leave out a header that an earlier unit of this run owns.
 
         This parse saw no active line in it because it did not walk it.  The
         operator saved the header between the two parses, thus its hash
@@ -674,8 +670,7 @@ class TestBlankOutInactiveFiles:
             rows = self._changed(conn, root, changed)
             with transaction(conn):
                 count = _blank_out_inactive_files(
-                    conn, "ch", root, rows, set(), set(), None,
-                    tu=self._disk_tu(monkeypatch), skip_files=frozenset({str(changed)}),
+                    conn, "ch", rows, set(), self._texts(), None,
                 )
             content = conn.execute(
                 "SELECT content FROM files WHERE config_hash='ch' AND path='src/changed.h'"
@@ -692,7 +687,7 @@ class TestBlankOutInactiveFiles:
 
 @pytest.mark.libclang
 class TestActivePathsFromRealParse:
-    """_build_filtered_file_content must tell the blank-out pass the truth.
+    """The parse must tell the blank-out pass the truth.
 
     The unit tests above hand *active_paths* in.  This one makes libclang
     produce it, because the defect was not in the blank-out pass alone — it
@@ -709,8 +704,8 @@ class TestActivePathsFromRealParse:
             upsert_file,
             upsert_project,
         )
-        from fw_context_mcp.indexer.ops import _build_filtered_file_content
         from fw_context_mcp.utils import compute_source_hash
+        from tests._store import store_texts_of
 
         root = tmp_path / "proj"
         (root / "src").mkdir(parents=True)
@@ -735,15 +730,13 @@ class TestActivePathsFromRealParse:
                 # The rows exist before the content pass runs, which is the
                 # order store_symbols_for_unit uses: _store_symbol_rows
                 # creates them, then the content fill writes into them.
-                # Without them `remaining` is 0 and the fast path returns
-                # before the loop this test is about.
                 upsert_file(conn, "ch", "src/main.c", "c", mtime=1.0)
                 upsert_file(conn, "ch", "src/api.h", "c", mtime=1.0)
 
             unit = next(iter(parse_cc(cc)))
             # First pass fills the content of both files.
             with transaction(conn):
-                _build_filtered_file_content(conn, unit, "ch", root)
+                store_texts_of(conn, unit, "ch", root)
 
             before = conn.execute(
                 "SELECT content FROM files WHERE config_hash='ch' AND path='src/api.h'"
@@ -765,7 +758,7 @@ class TestActivePathsFromRealParse:
             )
             unit = next(iter(parse_cc(cc)))
             with transaction(conn):
-                _build_filtered_file_content(conn, unit, "ch", root)
+                store_texts_of(conn, unit, "ch", root)
 
             after = conn.execute(
                 "SELECT content FROM files WHERE config_hash='ch' AND path='src/api.h'"
@@ -1807,7 +1800,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
 
     def test_analysis_deleted_during_cleanup(self, store_db, tmp_path: Path):
         """_delete_old_for_tu cleans up llm_analysis for all symbols of the TU."""
-        from fw_context_mcp.indexer.ops import store_symbols_for_unit
+        from tests._store import store_unit
 
         conn, config_hash, root = store_db
 
@@ -1907,7 +1900,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
         # re-inserting symbols.  The old analysis is deleted and no longer
         # associated with the new symbol IDs.
         with transaction(conn):
-            syms_added, _, _ = store_symbols_for_unit(
+            syms_added, _, _ = store_unit(
                 conn,
                 unit,
                 config_hash,
@@ -1915,7 +1908,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
                 vendor_patterns=[],
                 project_patterns=[],
                 index_refs=False,
-                pre_parsed=ExtractionResult(symbols=[sym]),
+                result=ExtractionResult(symbols=[sym]),
             )
 
         assert syms_added == 1
@@ -1928,7 +1921,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
 
     def test_analysis_dropped_when_content_changed(self, store_db, tmp_path: Path):
         """Changed symbol content means analysis is dropped during reindex."""
-        from fw_context_mcp.indexer.ops import store_symbols_for_unit
+        from tests._store import store_unit
 
         conn, config_hash, root = store_db
 
@@ -2019,7 +2012,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
         )
 
         with transaction(conn):
-            syms_added, _, _ = store_symbols_for_unit(
+            syms_added, _, _ = store_unit(
                 conn,
                 unit,
                 config_hash,
@@ -2027,7 +2020,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
                 vendor_patterns=[],
                 project_patterns=[],
                 index_refs=False,
-                pre_parsed=ExtractionResult(symbols=[sym]),
+                result=ExtractionResult(symbols=[sym]),
             )
 
         assert syms_added == 1
@@ -2047,7 +2040,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
 
     def test_symbols_without_analysis_not_restored(self, store_db, tmp_path: Path):
         """Symbols without existing analysis do not get analysis during reindex."""
-        from fw_context_mcp.indexer.ops import store_symbols_for_unit
+        from tests._store import store_unit
 
         conn, config_hash, root = store_db
 
@@ -2123,7 +2116,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
         )
 
         with transaction(conn):
-            syms_added, _, _ = store_symbols_for_unit(
+            syms_added, _, _ = store_unit(
                 conn,
                 unit,
                 config_hash,
@@ -2131,7 +2124,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
                 vendor_patterns=[],
                 project_patterns=[],
                 index_refs=False,
-                pre_parsed=ExtractionResult(symbols=[sym]),
+                result=ExtractionResult(symbols=[sym]),
             )
 
         assert syms_added == 1
@@ -2143,7 +2136,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
 
     def test_analysis_columns_synced_on_restore(self, store_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         """Phase 3: when analysis is restored, symbols.summary/inputs/outputs are updated."""
-        from fw_context_mcp.indexer.ops import store_symbols_for_unit
+        from tests._store import store_unit
 
         conn, config_hash, root = store_db
 
@@ -2248,7 +2241,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
         )
 
         with transaction(conn):
-            syms_added, _, _ = store_symbols_for_unit(
+            syms_added, _, _ = store_unit(
                 conn,
                 unit,
                 config_hash,
@@ -2256,7 +2249,7 @@ class TestStoreSymbolsForUnitAnalysisRestore:
                 vendor_patterns=[],
                 project_patterns=[],
                 index_refs=False,
-                pre_parsed=ExtractionResult(symbols=[sym]),
+                result=ExtractionResult(symbols=[sym]),
             )
 
         # Check denormalized columns on symbols
@@ -5085,10 +5078,10 @@ class TestReindexRefreshesEachListing:
 
         monkeypatch.setattr(manifest_mod, "load", lambda db_dir, config_hash: manifest)
         monkeypatch.setattr(manifest_mod, "save", lambda data, db_dir, config_hash: saved.update(data))
-        # The parse read the header, and it changed.  No TU: the entry gets
+        # The parse read the header, and it changed.  No hash of the source: the entry gets
         # no source hash, which is not "OLD" either.
         maintenance._update_manifest_after_reindex(
-            [(unit, SimpleNamespace(tu=None, parse_fatal=False)) for unit in units],
+            [(unit, SimpleNamespace(result=SimpleNamespace(parse_fatal=False), file_hashes={})) for unit in units],
             [[{"path": "src/h.h", "hash": "NEW", "generated": False}] for _ in units],
             tmp_path, tmp_path / "index", "deadbeef",
             transient_defines=DEFAULT_TRANSIENT_DEFINES,
@@ -5239,7 +5232,7 @@ class TestReindexKeepsTheGeneratedFlag:
         monkeypatch.setattr(manifest_mod, "save", fake_save)
 
         maintenance._update_manifest_after_reindex(
-            [(self._unit(tmp_path, "src/main.c"), SimpleNamespace(tu=None, parse_fatal=False))],
+            [(self._unit(tmp_path, "src/main.c"), SimpleNamespace(result=SimpleNamespace(parse_fatal=False), file_hashes={}))],
             [[{"path": "build/zephyr/include/generated/autoconf.h", "hash": "NEW", "generated": False}]],
             tmp_path,
             tmp_path / "index",

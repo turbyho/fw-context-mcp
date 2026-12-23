@@ -498,7 +498,7 @@ def test_the_index_holds_the_facts_and_a_reparse_replaces_them(tmp_path: Path, t
         upsert_build_config,
         upsert_project,
     )
-    from fw_context_mcp.indexer.ops import store_symbols_for_unit
+    from tests._store import store_unit
 
     src = tmp_path / "fp.c"
     src.write_text(_C, encoding="utf-8")
@@ -508,7 +508,7 @@ def test_the_index_holds_the_facts_and_a_reparse_replaces_them(tmp_path: Path, t
         with transaction(conn):
             upsert_project(conn, "pid", "p", str(tmp_path))
             upsert_build_config(conn, "ch", "pid", "cc.json")
-        store_symbols_for_unit(conn, unit, "ch", tmp_path, index_refs=True)
+        store_unit(conn, unit, "ch", tmp_path, index_refs=True)
         conn.commit()
         sites = conn.execute("SELECT file, line, caller, slot FROM slot_sites ORDER BY line").fetchall()
         sources = conn.execute("SELECT COUNT(*) FROM slot_sources WHERE file = 'fp.c'").fetchone()[0]

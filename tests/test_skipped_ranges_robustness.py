@@ -128,25 +128,29 @@ class TestTheModuleDegrades:
 
 
 class TestTheMapIsComputedOncePerUnit:
-    """``store_symbols_for_unit`` already has the map that the content pass needs."""
+    """The extraction of a unit already has the map that the bodies and the texts need."""
 
     def test_a_given_map_is_used_as_it_is(self, monkeypatch, tmp_path: Path) -> None:
-        """The parameter must replace the call, not only add to it."""
-        from fw_context_mcp.indexer import ops
+        """The map of the extraction must replace the call, not only add to it."""
+        from fw_context_mcp.indexer import _prepare
+        from fw_context_mcp.indexer.symbols import ExtractionResult
 
         calls: list = []
+        used: list = []
+        monkeypatch.setattr(_prepare, "collect_skipped_lines", lambda tu: calls.append(tu) or {})
+        monkeypatch.setattr(_prepare, "parsed_hashes", lambda tu, source: {})
         monkeypatch.setattr(
-            ops, "collect_skipped_lines", lambda tu: calls.append(tu) or {}
+            _prepare, "_read_texts",
+            lambda *args, skipped, **kwargs: used.append(skipped) or _prepare.UnitTexts(),
         )
-        # A parse of a real unit is out of scope here: the call must not
-        # happen at all, thus the function raises before it needs one.
-        with pytest.raises(AttributeError):
-            ops._build_filtered_file_content(
-                None, SimpleNamespace(file=tmp_path / "main.c"), "ch", tmp_path,
-                existing_tu=object(), skipped={Path("/x"): {1}},
-            )
+        skipped = {Path("/x"): {1}}
 
+        _prepare.prepare_result(
+            SimpleNamespace(file=tmp_path / "main.c"), ExtractionResult(tu=object(), skipped=skipped), tmp_path,
+        )
+
+        assert used == [skipped]
         assert calls == [], (
-            "the caller handed over the map of this unit, thus collecting it "
+            "the extraction handed over the map of this unit, thus collecting it "
             "again walks every range and resolves every path twice"
         )

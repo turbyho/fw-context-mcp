@@ -2572,7 +2572,7 @@ class ExtractionResult:
     # caller must read them from the parse.
     skipped: dict[Path, set[int]] | None = None
     # The file-level cursors of *tu*, for the text of the files
-    # (``ops._build_filtered_file_content``).  None without *tu*.
+    # (``_prepare._read_texts``).  None without *tu*.
     cursors: FileLevelCursors | None = None
     # The file key of each place that a USR of the parse holds, as a mark or
     # left out by the merge, and the merge key of each class template whose

@@ -26,8 +26,8 @@ from fw_context_mcp.indexer.db._callgraph import (
 )
 from fw_context_mcp.indexer.macros import MacroDefinition, UnitMacros, store_values_of_build
 from fw_context_mcp.indexer.nvic import RUNTIME_VECTOR_REF_KIND
-from fw_context_mcp.indexer.ops import store_symbols_for_unit
 from fw_context_mcp.path_key import canonical_path
+from tests._store import store_unit
 from tests._toolchains import unit_of
 
 pytestmark = pytest.mark.libclang
@@ -59,7 +59,7 @@ def _index(tmp_path, code, filename="us_ticker.c", *, toolchain):
     with transaction(conn):
         upsert_project(conn, "pid", "p", str(tmp_path))
         upsert_build_config(conn, CONFIG, "pid", "cc.json")
-    store_symbols_for_unit(conn, unit, CONFIG, tmp_path, index_refs=True)
+    store_unit(conn, unit, CONFIG, tmp_path, index_refs=True)
     # The macros step of the run: the definition at the end of the one unit.
     # A fake gives the answer of clang -dM -E for this file, thus the test
     # needs no clang binary.

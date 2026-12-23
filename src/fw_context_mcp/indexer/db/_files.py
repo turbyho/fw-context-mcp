@@ -239,7 +239,7 @@ EMPTY_FILE_HASH = hashlib.sha256(b"").hexdigest()
 # fill a text that does not exist.  The hash tells the two apart: only a file
 # of 0 bytes has this one.  A file with bytes and no active line is no case
 # of its own: its text is one newline for each line
-# (``ops._build_filtered_file_content``).
+# (``ops.store_texts``).
 TEXT_IS_MISSING_SQL = f"content = '' AND source_hash != '{EMPTY_FILE_HASH}'"
 
 

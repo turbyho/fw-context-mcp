@@ -59,7 +59,7 @@ def indexed(tmp_path: Path, toolchain):
         upsert_build_config,
         upsert_project,
     )
-    from fw_context_mcp.indexer.ops import store_symbols_for_unit
+    from tests._store import store_unit
 
     root = tmp_path / "proj"
     (root / "src").mkdir(parents=True)
@@ -85,7 +85,7 @@ def indexed(tmp_path: Path, toolchain):
             upsert_build_config(conn, CONFIG_HASH, PROJECT_ID, str(cc))
         unit = next(iter(parse_cc(cc)))
         with transaction(conn):
-            store_symbols_for_unit(conn, unit, CONFIG_HASH, root)
+            store_unit(conn, unit, CONFIG_HASH, root)
         yield conn, root
     finally:
         conn.close()

@@ -18,7 +18,7 @@ from fw_context_mcp.indexer.db import (
     upsert_build_config,
     upsert_project,
 )
-from fw_context_mcp.indexer.ops import store_symbols_for_unit
+from tests._store import store_unit
 from tests._toolchains import unit_of
 
 pytestmark = pytest.mark.libclang
@@ -48,7 +48,7 @@ def _index(tmp_path, code, filename="isr_tables.c", *, toolchain):
     unit = unit_of(src, toolchain, ["-std=c11"], directory=tmp_path, language="c")
 
     conn = _open(tmp_path, CONFIG)
-    store_symbols_for_unit(conn, unit, CONFIG, tmp_path, index_refs=True)
+    store_unit(conn, unit, CONFIG, tmp_path, index_refs=True)
     conn.commit()
     return conn
 

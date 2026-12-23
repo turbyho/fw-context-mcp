@@ -387,7 +387,7 @@ def filtered_content(lines: list[str], active_lines: set[int]) -> str | None:
     if not lines:
         return None
     # The range covers the whole file, for the reason the C path in
-    # `ops._build_filtered_file_content` gives: a range that stopped at the
+    # `_prepare._read_texts` gives: a range that stopped at the
     # last active line cut off the tail of every file that ends with
     # `#endif`, and the stored length of the file with it.
     return "".join(

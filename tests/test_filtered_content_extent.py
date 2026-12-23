@@ -50,7 +50,7 @@ def _fill_content(toolchain: Toolchain, root: Path, db_path: Path, files: dict[s
         upsert_file,
         upsert_project,
     )
-    from fw_context_mcp.indexer.ops import _build_filtered_file_content
+    from tests._store import store_texts_of
 
     write_sources(root, files)
 
@@ -67,16 +67,14 @@ def _fill_content(toolchain: Toolchain, root: Path, db_path: Path, files: dict[s
         with transaction(conn):
             upsert_project(conn, "pid", "p", str(root))
             upsert_build_config(conn, "ch", "pid", str(cc))
-            # The rows must exist before the content pass: `remaining` counts
-            # files with empty content, and a zero count takes the fast path
-            # that returns before the fill loop this test exercises.
+            # The rows exist before the content pass, as in the store of a unit.
             for rel in files:
                 lang = "cpp" if Path(rel).suffix in {".cpp", ".hpp", ".cc"} else "c"
                 upsert_file(conn, "ch", rel, lang, mtime=1.0)
 
         unit = next(iter(parse_cc(cc)))
         with transaction(conn):
-            _build_filtered_file_content(conn, unit, "ch", root)
+            store_texts_of(conn, unit, "ch", root)
 
         return {
             row["path"]: row["content"]
@@ -559,8 +557,8 @@ def _index_bodies(toolchain: Toolchain, root: Path, db_path: Path, source: str) 
     documented fallback and not what these tests are about.
     """
     from fw_context_mcp.indexer.db import open_db, upsert_build_config, upsert_project
-    from fw_context_mcp.indexer.ops import store_symbols_for_unit
     from fw_context_mcp.indexer.symbols import extract_all
+    from tests._store import store_unit
 
     src_dir = root / "src"
     write_sources(src_dir, {"main.cpp": source})
@@ -573,10 +571,10 @@ def _index_bodies(toolchain: Toolchain, root: Path, db_path: Path, source: str) 
         upsert_build_config(conn, "ch", "pid", str(src_dir / "compile_commands.json"))
 
         result = extract_all(unit, with_refs=False, return_tu=True)
-        store_symbols_for_unit(
+        store_unit(
             conn, unit, "ch", root,
             project_patterns=["src/%"],
-            pre_parsed=result,
+            result=result,
         )
         conn.commit()
 
@@ -666,7 +664,7 @@ class TestContentHashMatchesTheStoredBody:
         "changed" for an edit the build never sees, and the analysis of that
         symbol would be made again.
         """
-        from fw_context_mcp.indexer.ops import _read_body
+        from fw_context_mcp.indexer._prepare import _read_body
         from fw_context_mcp.utils import compute_content_hash
 
         before = [
@@ -699,7 +697,7 @@ class TestContentHashMatchesTheStoredBody:
         Most files hold no inactive branch, and the body must then be the
         exact text of the extent.
         """
-        from fw_context_mcp.indexer.ops import _read_body
+        from fw_context_mcp.indexer._prepare import _read_body
 
         lines = ["a\n", "b\n", "c\n", "d\n"]
         assert _read_body(lines, 1, 3, frozenset()) == "a\nb\nc\n"

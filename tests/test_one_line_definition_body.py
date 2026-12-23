@@ -41,7 +41,7 @@ def _index(toolchain: Toolchain, root: Path, db_path: Path, files: dict[str, str
         upsert_build_config,
         upsert_project,
     )
-    from fw_context_mcp.indexer.ops import store_symbols_for_unit
+    from tests._store import store_unit
 
     write_sources(root, files)
 
@@ -65,7 +65,7 @@ def _index(toolchain: Toolchain, root: Path, db_path: Path, files: dict[str, str
 
         unit = next(iter(parse_cc(cc)))
         with transaction(conn):
-            store_symbols_for_unit(conn, unit, "ch", root)
+            store_unit(conn, unit, "ch", root)
 
         return [
             dict(row)

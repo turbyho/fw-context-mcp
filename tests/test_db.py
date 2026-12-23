@@ -1775,8 +1775,8 @@ class TestFilesIsProject:
     def test_files_is_project_set_during_indexing(self, tmp_path, toolchain):
         """store_symbols_for_unit sets files.is_project based on vendor_patterns."""
         from fw_context_mcp.indexer.db import open_db, upsert_build_config, upsert_project
-        from fw_context_mcp.indexer.ops import store_symbols_for_unit
         from fw_context_mcp.indexer.symbols import ExtractionResult, extract_all
+        from tests._store import store_unit
 
         src = tmp_path / "src"
         src.mkdir()
@@ -1804,11 +1804,11 @@ class TestFilesIsProject:
         r = extract_all(unit_proj, with_refs=False)
         syms, refs, inheritance, macros = r.symbols, r.references, r.inheritance, r.macros
         conn.execute("DELETE FROM symbols WHERE config_hash = ?", (config_hash,))
-        store_symbols_for_unit(
+        store_unit(
             conn, unit_proj, config_hash, tmp_path,
             vendor_patterns=vendor_patterns,
             project_patterns=project_patterns,
-            pre_parsed=ExtractionResult(
+            result=ExtractionResult(
                 symbols=syms, references=refs, inheritance=inheritance,
                 macros=macros,
             ),
@@ -1826,11 +1826,11 @@ class TestFilesIsProject:
         unit_vendor = unit_of(vendor_file, toolchain, ["-std=c++17"], directory=vendor, language="cpp")
         r = extract_all(unit_vendor, with_refs=False)
         syms_v, refs_v, inh_v, mac_v = r.symbols, r.references, r.inheritance, r.macros
-        store_symbols_for_unit(
+        store_unit(
             conn, unit_vendor, config_hash, tmp_path,
             vendor_patterns=vendor_patterns,
             project_patterns=project_patterns,
-            pre_parsed=ExtractionResult(
+            result=ExtractionResult(
                 symbols=syms_v, references=refs_v, inheritance=inh_v,
                 macros=mac_v,
             ),
@@ -1852,8 +1852,8 @@ class TestFilesIsProject:
     def test_project_patterns_override_vendor(self, tmp_path, toolchain):
         """project_patterns take priority over vendor_patterns in is_project calc."""
         from fw_context_mcp.indexer.db import open_db, upsert_build_config, upsert_project
-        from fw_context_mcp.indexer.ops import store_symbols_for_unit
         from fw_context_mcp.indexer.symbols import ExtractionResult, extract_all
+        from tests._store import store_unit
 
         src = tmp_path / "lib" / "muj_modul"
         src.mkdir(parents=True)
@@ -1873,11 +1873,11 @@ class TestFilesIsProject:
         unit = unit_of(proj_file, toolchain, ["-std=c++17"], directory=src, language="cpp")
         r = extract_all(unit, with_refs=False)
         syms, refs, inheritance, macros = r.symbols, r.references, r.inheritance, r.macros
-        store_symbols_for_unit(
+        store_unit(
             conn, unit, config_hash, tmp_path,
             vendor_patterns=vendor_patterns,
             project_patterns=project_patterns,
-            pre_parsed=ExtractionResult(
+            result=ExtractionResult(
                 symbols=syms, references=refs, inheritance=inheritance,
                 macros=macros,
             ),

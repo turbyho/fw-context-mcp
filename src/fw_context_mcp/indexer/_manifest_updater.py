@@ -461,7 +461,7 @@ def _update_manifest_after_index(
         return carried
 
     if tu_headers is not None:
-        # Use pre-collected header hashes from _build_filtered_file_content.
+        # Use pre-collected header hashes from _prepare.UnitTexts.
         # Avoids a second libclang parse — tu_headers was populated during
         # the main TU loop for every unchanged/updated TU.
         log.info("Building manifest.json from %d pre-collected TU headers...", len(tu_headers))

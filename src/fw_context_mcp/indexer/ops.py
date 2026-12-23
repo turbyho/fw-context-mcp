@@ -1,4 +1,4 @@
-"""Shared indexing operations — parse TU, store symbols, refs, macros, content.
+"""Shared indexing operations — store the symbols, refs, macros and texts of a parsed TU.
 
 Three code paths share this module:
   1. Bulk index (``runner.py``) — full Cold reindex of all TUs
@@ -7,18 +7,17 @@ Three code paths share this module:
   3. Auto-reindex (file watcher daemon) — background update on save
 
 Pipeline, per TU (``store_symbols_for_unit``):
-  1. Parse with libclang (or use caller-supplied *pre_parsed* to avoid
-     double parsing when the caller already parsed outside the write lock)
+  1. Take the result of the parse (``_prepare.prepare_unit``), which the
+     caller made outside the write lock
   2. Delete old symbols, refs, inheritance, slot facts, and macro rows
      for this TU
   3. Insert new symbol rows — compute ``is_project`` from vendor/project
-     LIKE patterns, extract function bodies from the text that the parse
-     read, via cached reads
+     LIKE patterns
   4. Insert refs, the slot facts of the indirect calls, and inheritance
      rows
   5. Store macro definitions (per-TU replacement)
-  6. Fill ``files.content`` with ``#ifdef``-filtered text — tokenize the
-     TU to find which lines are active for the build configuration
+  6. Fill ``files.content`` with the ``#ifdef``-filtered texts of the
+     parse that the index needs (``store_texts``)
 
 No post-processing pass writes call edges here.  A cross-TU backfill once
 read ``obj.method(`` in the stored text of each file and took the target
@@ -35,40 +34,27 @@ Design decisions:
   - All database writes happen inside a caller-managed transaction —
     this module never commits.  The caller can group multiple TUs into
     a single transaction for speed, or commit per-TU for incremental work.
-  - Pre-parsed data (``pre_parsed`` kwarg) lets the caller run expensive
-    libclang parsing outside the write lock, then hand the results to
-    ``store_symbols_for_unit`` for fast DB insertion.
-  - The ``_body_cache`` avoids re-reading the same header file hundreds
-    of times during a single TU — OrderedDict with manual eviction caps
-    memory at ~200 files.
+  - No function here needs libclang.  All that needs the live parse is in
+    ``_prepare.py``, and its result is plain data.
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import sqlite3
 import time
-
-try:
-    from clang.cindex import TranslationUnitLoadError
-except ImportError:
-    TranslationUnitLoadError = RuntimeError  # clang not available — use fallback
-from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     # Type-only import: fw_context_mcp.indexer.symbols pulls in libclang at
     # import time, and ops is imported on paths that never parse.
-    from fw_context_mcp.indexer._file_level import FileLevelCursors
+    from fw_context_mcp.indexer._prepare import FileText, PreparedUnit, UnitTexts
     from fw_context_mcp.indexer._slots import SlotFacts
-    from fw_context_mcp.indexer.symbols import ExtractionResult
 
 from fw_context_mcp.indexer.db import (
-    TEXT_IS_MISSING_SQL,
     delete_slot_facts_of_unit,
     get_file_mtimes,
     insert_inheritance_batch,
@@ -92,110 +78,12 @@ from fw_context_mcp.indexer.db import (
 from fw_context_mcp.path_key import canonical_key, canonical_path, index_key
 from fw_context_mcp.utils import (
     CPP_EXTENSIONS,
-    decode_source_lines,
-    read_file_lines,
 )
 
-from ._parsed_text import decode_lines, file_of_parse, parsed_bytes, parsed_hash, parsed_hashes
 from .db._files import FileIdLookup
 from .manifest import _is_generated_header
-from .skipped_ranges import collect_skipped_lines
 
 log = logging.getLogger(__name__)
-
-# NOTE(turbyho, 2026-07-31): Each header is opened/read/closed individually — 500+ headers = 500+
-# open/read/close cycles per TU.  Consider batch I/O for read_file_lines.
-#
-# OrderedDict with manual eviction is used instead of functools.lru_cache
-# because the cached values are large list[str] objects and we need an
-# explicit, small cap — lru_cache defaults to 128 but drops old entries
-# even when they are still useful within one TU.  A per-TU OrderedDict
-# with `popitem(last=False)` acts like FIFO: oldest entries (from already-
-# processed headers) are evicted first, while recently-used entries
-# (headers shared across many symbols in the same file) stay resident.
-_body_cache: OrderedDict[str, list[str] | None] = OrderedDict()
-_BODY_CACHE_MAX_ENTRIES = 200
-
-
-def _cached_read_lines(abs_path: str, tu: Any = None) -> list[str] | None:
-    """Read all lines of *abs_path*, caching the result in an LRU-like cache.
-
-    The lines are the text that the parse of *tu* read, when *tu* loaded the
-    file: a body is cut by the extents of that parse, and a read of the disk
-    after the parse cut the text of a file saved meanwhile.  A file that the
-    parse did not load has no such text,
-    and the disk is its only source.  The decode is the one of the disk
-    (``decode_source_lines``), thus an unchanged file gives the same lines.
-
-    Returns ``None`` when the file cannot be read (OSError, missing file).
-    The cache is per-TU — ``_clear_body_cache()`` is called at the start
-    of each TU so a later TU re-reads files that changed on disk.
-
-    Performance: a header included by 200 symbols in one TU would trigger
-    200 file reads without this cache.  With the cache, the first read
-    costs one I/O call; the next 199 are dictionary lookups.
-    """
-    if abs_path not in _body_cache:
-        if len(_body_cache) >= _BODY_CACHE_MAX_ENTRIES:
-            _body_cache.popitem(last=False)
-        data = parsed_bytes(tu, file_of_parse(tu, abs_path)) if tu is not None else None
-        _body_cache[abs_path] = decode_source_lines(data) if data is not None else read_file_lines(abs_path)
-    else:
-        _body_cache.move_to_end(abs_path)
-    return _body_cache[abs_path]
-
-
-def _clear_body_cache() -> None:
-    """Drop all cached file contents at the start of a new TU.
-
-    Header files may have been modified between TU parses (unlikely during
-    a single bulk index, but possible during auto-reindex).  Clearing the
-    cache ensures the next TU reads fresh data from disk.
-    """
-    _body_cache.clear()
-
-
-def _read_body(
-    lines: list[str], start_line: int, end_line: int, skipped: AbstractSet[int]
-) -> str:
-    """Extract symbol body from pre-read file lines using libclang extents.
-
-    *start_line* and *end_line* are 1-based.
-    Returns the joined body text or an empty string when the range is invalid.
-
-    *skipped* holds the lines of *the file these lines come from* that the
-    preprocessor did not take (see ``skipped_ranges.py``).  An extent is one
-    continuous range of lines, thus a dead ``#ifdef`` block inside a body is
-    inside the extent of that body.  Such a line becomes a bare newline: the
-    body then holds only the code that compiles, and every line that stays
-    keeps its number.
-
-    The parameter has no default on purpose.  A body that reaches the index
-    unfiltered shows dead code as live code, and an audit can then approve
-    code that the compiler never sees.  A required parameter makes the type
-    checker name each call site instead.
-
-    ``start_line <= end_line`` reaches a body that begins and ends on ONE
-    line.  An embedded header carries that shape by habit — ``bool ready()
-    const { return r_; }`` — and the guard that asked for more than one line
-    gave every such definition an empty body.  Measured on one index: 1102
-    definitions, all of them one line long, none of them reachable through
-    ``search_bodies``.  ``_postprocess.py`` already made the same repair for
-    the call graph; this is the same off-by-one on the stored text.
-
-    ``0 < start_line`` keeps a row with no extent out.  Python reads a
-    negative index from the end of the list, thus line 0 used to give the
-    text of the LAST line of the file.
-    """
-    if not (0 < start_line <= end_line <= len(lines)):
-        return ""
-    if not skipped:
-        return "".join(lines[start_line - 1 : end_line])
-    return "".join(
-        "\n" if number in skipped else lines[number - 1]
-        for number in range(start_line, end_line + 1)
-    )
-
 
 def _normalize_file_path(file_path: str, project_root: Path) -> str:
     """Convert a file path to project-relative when inside *project_root*.
@@ -205,7 +93,7 @@ def _normalize_file_path(file_path: str, project_root: Path) -> str:
     that produced two ``files`` rows for one file: libclang reports a system
     header reached through an include path as
     ``/usr/lib64/gcc/…/16/../../../../include/c++/16/algorithm``, which this
-    function stored verbatim, while ``_build_filtered_file_content`` stored
+    function stored verbatim, while the content pass stored
     ``str(Path(p).resolve())`` — ``/usr/include/c++/16/algorithm``.  The
     symbols hung off one row and the content off the other, and nothing
     matched them up.  Measured on the ESP32 project: 145 duplicate rows, and the
@@ -219,397 +107,61 @@ def _normalize_file_path(file_path: str, project_root: Path) -> str:
     return index_key(file_path, project_root)
 
 
-def _token_lines_of_file(tu: Any, handle: Any, size: int) -> set[int]:
-    """Give every line that a token of the file of *handle* covers.
+def store_texts(
+    conn,
+    config_hash: str,
+    project_root: Path,
+    source_file: Path,
+    texts: UnitTexts,
+    *,
+    refresh_paths: AbstractSet[str] = frozenset(),
+    build_dir_patterns: list[str] | None = None,
+) -> int:
+    """Store the text of each file of *texts* that the index needs, and return their count.
 
-    *handle* is the libclang file of the parse, and *size* the length of the
-    text that the parse read (``_parsed_text.parsed_bytes``).  The function
-    took a path, looked the file up by it, and took the size from the disk:
-    a file cut after the parse lost the tokens of its tail, and a header
-    reached through a symlink and saved by a rename got no handle.
-
-    The caller asks for one file at a time, and only for a file it is about
-    to write.  A header that already holds text needs no answer here, thus
-    a batch over every file of the TU would tokenize hundreds of files for
-    an answer that nothing reads.
-
-    WHY this function is necessary: ``tu.cursor.get_tokens()`` answers for
-    the MAIN file only, and the caller kept one line for each token — the
-    line the token starts on.  The two limits together erase text that the
-    build compiles:
-
-    * A block comment is ONE token whose extent spans its whole range.  The
-      start-line rule stored the ``/*`` and dropped every line after it, the
-      closing ``*/`` included.  A reader then saw a comment that no line
-      closes, and read the live code below it as commented out.  The same
-      shape holds for a string that a backslash continues, and for a raw
-      string literal.
-    * A header carries no token at all, thus every comment and every
-      conditional directive was absent from it.  A vendor SDK keeps the
-      description of each register and each bit in those comments.
-
-    Tokenization is a raw lexer, thus it answers for a dead ``#if`` branch
-    also.  The caller subtracts ``collect_skipped_lines`` from this answer,
-    and that subtraction is what separates live text from dead text.  See
-    ``skipped_ranges.py``.
-
-    An empty file and a libclang that will not answer for a file give an
-    empty set.  Such a file then keeps the lines that the AST walk found
-    for it, which is what it had before this pass existed.
-    """
-    from clang import cindex as cx
-
-    if not size:
-        return set()
-
-    rows: set[int] = set()
-    try:
-        # The token below carries the spelling that libclang uses, which is
-        # the spelling of this handle and not always the string the caller
-        # gave.  Comparing against the caller string would drop every token
-        # of the file when the two differ.
-        own_name = str(handle.name)
-        extent = cx.SourceRange.from_locations(
-            cx.SourceLocation.from_offset(tu, handle, 0),
-            cx.SourceLocation.from_offset(tu, handle, size),
-        )
-        for token in tu.get_tokens(extent=extent):
-            span = token.extent
-            start = span.start
-            if start.file is None or str(start.file.name) != own_name:
-                # A token that a macro expansion moved to a different file.
-                # Its lines belong to that file, not to this one.
-                continue
-            rows.update(range(start.line, span.end.line + 1))
-    except (AttributeError, OSError, TypeError, ValueError):
-        # A deliberate boundary, for the reason `skipped_ranges.py` gives:
-        # an index run of a large project takes hours, thus a file that
-        # libclang will not tokenize must cost the run only the comments of
-        # that file, and not the run itself.
-        log.debug("could not tokenize %s for the content fill", getattr(handle, "name", handle), exc_info=True)
-        return set()
-    return rows
-
-
-def _build_filtered_file_content(
-    conn, unit, config_hash: str, project_root: Path, *, build_dir_patterns: list[str] | None = None, existing_tu=None,
-    skip_files: frozenset[str] | None = None,
-    refresh_paths: set[str] | None = None,
-    skipped: dict[Path, set[int]] | None = None,
-    cursors: FileLevelCursors | None = None,
-) -> tuple[int, list[dict]]:
-    """Find the active lines of each file of a TU, store ifdef-filtered content.
-
-    Parses *unit* (a ``CompilationUnit`` data class) with libclang, then
-    collects the lines that hold text and subtracts the lines that the
-    preprocessor skipped.  Three steps build the first set — the tokens of
-    the TU, the extent of every cursor, and the tokens of each file this
-    parse owns (``_token_lines_of_files``) — and none of them can tell an
-    inactive ``#if`` branch from live code.  ``collect_skipped_lines`` gives
-    the record the preprocessor made of the branches it did not take, and
-    that record decides.  See ``skipped_ranges.py``.
-
-    The third step is what keeps a comment and a preprocessor directive in
-    the text.  The first two lose both: a token contributes only the line it
-    starts on, thus a block comment lost its closing marker, and a header
-    carries no token of its own at all.
-
-    Processes files whose ``content`` column is still empty, plus the files
-    named in *refresh_paths* — the set this parse owns, whose text just
-    changed.  Everything else keeps its stored content: re-filtering a file
-    that did not change would cost an AST walk for an identical result.
+    A file whose ``content`` column is still empty gets its text, and so does
+    each file named in *refresh_paths* — the set this parse owns, whose text
+    just changed.  Everything else keeps its stored content: it matches the
+    disk, and another unit owns it or read it first.
 
     WHY *refresh_paths* is needed: ``files.content`` backs ``read_file`` and
     ``search_content``.  Without it a file's indexed text is frozen at the
     first index — a re-parsed TU would report fresh symbols while the same
     tools served the pre-change source.
 
-    Also collects included header paths and their SHA-256 hashes — used by
-    the manifest update phase to avoid a second tokenization pass.
-
-    Inactive lines are replaced with ``\\n`` so line numbers stay
-    consistent with the original source.  The text spans the whole file:
-    the lines after the last active one are blank, and not absent, thus
-    ``len(content.splitlines())`` is the length of the file.
-
     Files inside *project_root* are stored with a relative path; files
     outside (framework headers from PlatformIO, ESP-IDF, Zephyr modules)
-    are stored with their absolute path so ``search_content`` can find
-    them.
+    are stored with their absolute path so ``search_content`` can find them.
 
-    *cursors* are the file-level cursors of *existing_tu*, without the files
-    of *skip_files*: the extraction of the unit read them already.
+    A header of which the unit compiles no line gets no row here (see
+    ``_blank_out_inactive_files`` for one that has a row).  The source file
+    of the unit (*source_file*) always gets its text, also when no line of it
+    is active: all of it in an ``#if`` that the build does not take, only
+    white space, or 0 bytes.  Before, such a file was left out.  The row then
+    kept the text from before the edit, and read_file and search_content gave
+    code that the build does not compile.  In a new index the unit had no
+    row, thus each run parsed it again.
 
-    Returns:
-        ``(filled_count, headers)`` where *filled_count* is the number of
-        files whose ifdef-filtered content was newly stored, and *headers*
-        is a list of ``{path, hash, generated}`` dicts for included header
-        files.
-
-    Important:
-        The caller **MUST** hold an active transaction.  This function
-        performs ``INSERT … ON CONFLICT UPDATE`` on the ``files`` table
-        and does not manage its own transaction boundary.  Partial failure
-        during content fill leaves ``files.content`` empty for some files,
-        and the early-return guard (``content=''`` check) skips them on
-        subsequent calls — the content is never filled for those files.
-
-    Side effects:
-        - Modifies ``files.content`` and ``files.mtime`` in the database.
-        - Reads source files from disk via libclang.
+    The caller **MUST** hold an active transaction: this function does not
+    manage its own.
     """
-    import time as _time
-
-    _t0 = _time.monotonic()
-
-    # ── Fast-path: skip tokenization + AST walk when all files already have content ──
-    # The files.content column is guaranteed to exist — it was added by
-    # _MIGRATION_ADD_COLUMNS during open_db().  We avoid _ensure_column()
-    # here because it's DDL that auto-commits in SQLite, which breaks
-    # any transaction the caller may be holding.
-    remaining = conn.execute(
-        f"SELECT COUNT(*) FROM files WHERE config_hash=? AND {TEXT_IS_MISSING_SQL}",
-        (config_hash,),
-    ).fetchone()[0]
-
-    from fw_context_mcp.indexer.symbols import _get_index
-
-    from ._libclang import cindex as cx
-
-    if existing_tu is not None:
-        tu = existing_tu  # reuse TU from extract_all — avoid double parse
-    else:
-        try:
-            tu = _get_index().parse(
-                str(unit.file),
-                args=unit.clang_args,
-                options=cx.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD,
-            )
-        except (RuntimeError, cx.TranslationUnitLoadError):
-            log.debug("_build_filtered_file_content: parse failed for %s", unit.file.name)
-            return 0, []
-
-    from fw_context_mcp.indexer.manifest import _is_generated_header
-
-    # ── Collect included header paths + SHA-256 hashes (always needed for manifest) ──
-    headers: list[dict] = []
-    seen_headers: set[str] = set()
-    # (resolved absolute path, content hash) for every header this parse
-    # read.  The blank-out pass at the end of this function needs both: the
-    # absolute path to read the file and to key the files row, and the hash
-    # to tell a changed header from an unchanged one.  `headers` alone
-    # cannot serve it — it stores the project-relative spelling.
-    header_files: list[tuple[str, str]] = []
-    # The libclang file of each file of the parse, keyed by its resolved
-    # path.  The reads below take the text of the parse through it, and not
-    # through a lookup by the resolved path: a lookup by a path that the
-    # parse did not use found no file for a header reached through a
-    # symlink and saved by a rename after the parse.  The main file comes
-    # under the name that the parse got, which libclang knows.
-    handles: dict[Path, Any] = {Path(unit.file).resolve(): file_of_parse(tu, str(unit.file))}
-
-    for inc in tu.get_includes():
-        abs_path = str(inc.include.name)
-        if abs_path in seen_headers:
-            continue
-        seen_headers.add(abs_path)
-
-        resolved = canonical_path(abs_path)
-        handles.setdefault(resolved, inc.include)
-        # No extension filter — see _collect_headers_from_tokens() for why.
-        # Anything reached by an #include belongs in the manifest, or it can
-        # neither be kept nor invalidated.
-        rel = index_key(resolved, project_root)
-
-        # The hash of the text that this parse read, not of the disk now: a
-        # header saved after the parse gave the manifest the hash of the new
-        # text beside the symbols of the old one.  See _parsed_text.py.
-        h = parsed_hash(tu, inc.include)
-        generated = _is_generated_header(rel, build_dir_patterns)
-        headers.append({"path": rel, "hash": h, "generated": generated})
-        header_files.append((str(resolved), h))
-
-    # ── Fast-path return: all files already have filtered content ──
-    # Skip tokenization and AST walk — they're only needed for content-fill,
-    # not for header collection (which only needs get_includes, already done).
-    filled = 0
-    # Asked before the fast-path return, because the answer decides whether
-    # that return may be taken at all.  One indexed lookup per header and no
-    # file read — the hashes arrived with header_files above, which this
-    # function computed for the manifest either way.
-    changed_headers = _changed_header_rows(conn, config_hash, project_root, header_files)
-    # A header without an owner gets its text from the first unit that compiles
-    # a line of it (a comment), also when that unit owns nothing.  Such a
-    # header mostly has no row, thus *remaining* does not count it.  Without
-    # this test, the text depended on the files that the reader owns.
-    if (
-        remaining == 0 and not refresh_paths and not changed_headers
-        and _all_have_text(conn, config_hash, project_root, header_files)
-    ):
-        return 0, headers
-    # A changed header sends this parse down the full path even when every
-    # file already has content.  The blank-out pass at the end needs to know
-    # which files carried an active line, and only the tokenization below
-    # can tell it — without that set it cannot separate a header an edit
-    # emptied from one that still holds code, and it blanked both.
-
-    # ── Build ifdef-filtered content for files that still need it ──
-    tokens = list(tu.cursor.get_tokens())
-
-    # ── Collect active lines from the main source file via tokenization ──
-    active: dict[str, set[int]] = {}
-    for tok in tokens:
-        loc = tok.location
-        if loc.file is not None:
-            fname = str(loc.file.name)
-            active.setdefault(fname, set()).add(loc.line)
-
-    # ── Collect active lines from all header files in a single AST traversal ──
-    # The subtrees of already-processed headers are not in the walk — content
-    # for those files was already stored during the first TU that included
-    # them.  A walk of headers that extract_all skipped gave content rows with
-    # no matching symbol rows (data inconsistency).
-    if cursors is None:
-        from fw_context_mcp.indexer._file_level import FileLevelCursors
-
-        cursors = FileLevelCursors(tu, unit.directory, skip_files)
-    for cursor in cursors.walk():
-        if cursor.location.file:
-            extent = cursor.extent
-            if extent.start.file and extent.end.file:
-                active.setdefault(str(cursor.location.file.name), set()).update(
-                    range(extent.start.line, extent.end.line + 1)
-                )
-
-    # Neither source above can tell an inactive #if branch from live code.
-    # The tokens come from a raw lexer, which does no preprocessing, and an
-    # extent is one continuous range of lines, thus it carries a dead block
-    # inside a function body along with the body.  The preprocessor kept a
-    # record of what it skipped; subtract it below, per file.
-    #
-    # A caller that already has the map for THIS TU passes it: the walk over
-    # every range and the resolve of every path are the same work twice.
-    if skipped is None:
-        skipped = collect_skipped_lines(tu)
-
+    # Before the loop, which changes the hashes that this compares.
+    changed_headers = _changed_header_rows(conn, config_hash, project_root, texts.header_files)
     # Paths this loop wrote.  The blank-out pass below must not touch them
     # again: this loop already put the current text there.
     written: set[str] = set()
-    # Every file this parse saw an active line in, whether or not the loop
-    # below writes it.  `written` cannot serve as that set: the loop also
-    # skips a file it deliberately leaves alone — one that already has text
-    # and that this parse does not own — and such a file carried active
-    # lines all the same.  The blank-out pass took the absence from
-    # `written` as "no active line" and erased the text of a header that
-    # still held code.
-    #
-    # WHY this set comes from `active` alone, and not from the token lines
-    # below: a file is in it when this parse saw CODE in the file.  The
-    # token pass answers for a comment and a directive also, thus a header
-    # that an edit reduced to comments would enter this set.  The blank-out
-    # pass lets such a path through, and the content loop also skips it when
-    # it already holds text that this parse does not own — the stale text
-    # would then stay for ever.  The two sets must therefore stay apart.
-    active_paths: set[str] = {
-        _normalize_file_path(path, project_root)
-        for path, lines in active.items()
-        if lines
-    }
-
-    # ── The files this loop can write ──
-    # Two groups, and both are necessary.  The first is every file that
-    # carries a cursor line, keyed on the RESOLVED path: `active` is keyed
-    # by the spelling libclang used at that point, and one file has more
-    # than one spelling inside one TU — `_normalize_file_path` gives the
-    # measurement.  The second is every file this parse read, because a
-    # header that holds only comments carries no cursor and would otherwise
-    # never reach the loop.
-    #
-    # `header_files` already holds resolved paths — the loop that built it
-    # resolved each one for the manifest — thus none is resolved again here.
-    # One resolve for each header of each TU is a system call the run cannot
-    # use: a large project reaches the same header from hundreds of TUs.
-    candidates: dict[Path, set[int]] = {}
-    for spelling, rows in active.items():
-        if rows:
-            candidates.setdefault(canonical_path(spelling), set()).update(rows)
-    unit_file = Path(unit.file).resolve()
-    for path in (str(unit_file), *(header for header, _ in header_files)):
-        candidates.setdefault(Path(path), set())
-
-    for resolved, cursor_lines in candidates.items():
-        abs_path = str(resolved)
-        db_path = _normalize_file_path(abs_path, project_root)
-
-        # Already processed — and not owned by this parse, so its stored
-        # content still matches the disk.
+    for db_path, text in texts.files.items():
+        if text.content is None:
+            continue
         row = conn.execute(
-            "SELECT content FROM files WHERE config_hash=? AND path=?",
-            (config_hash, db_path),
+            "SELECT content FROM files WHERE config_hash=? AND path=?", (config_hash, db_path),
         ).fetchone()
-        if row and row[0] and not (refresh_paths and db_path in refresh_paths):
+        if row and row[0] and db_path not in refresh_paths:
             continue  # already have filtered content
-
-        # Tokenize only now, when the file is really going to be written.
-        # WHY here and not in one batch before the loop: the file that this
-        # TU writes is not the file that this TU owns.  A batch over the
-        # owned files tokenized a header that an earlier TU had already
-        # filled, and left the header that THIS TU writes without an answer.
-        # Measured on one project: a header kept its multi-line comments and
-        # lost its `#pragma once` and its first two comment lines.
-        #
-        # The text that the parse read, and not the disk now: active_lines
-        # are lines of that text.  A file saved after the parse gave the row
-        # the new text, filtered with the active lines of the old one.
-        # Measured: a header with one line more lost that line, and read_file
-        # then showed text that no symbol row describes.  A file of a cursor
-        # that no include names is looked up by its path.
-        handle = handles.get(resolved) or file_of_parse(tu, abs_path)
-        data = parsed_bytes(tu, handle)
-        if data is None:
-            continue
-
-        # Drop the lines of every inactive #if branch after the merge.
-        # `skipped` is keyed by the resolved path, which is the key of this
-        # loop, thus the two sides meet.  This subtraction is what keeps the
-        # comments of a dead branch out of the stored text.
-        active_lines = (cursor_lines | _token_lines_of_file(tu, handle, len(data))) - skipped.get(
-            resolved, frozenset()
-        )
-        # A header without an active line gets no row here (see
-        # _blank_out_inactive_files for one that has a row).  The source file
-        # of the unit always gets its text, also when no line of it is
-        # active: all of it in an `#if` that the build does not take, only
-        # white space, or 0 bytes.  Before, the loop left it out.  The row
-        # then kept the text from before the edit, and read_file and
-        # search_content gave code that the build does not compile.  In a new
-        # index the unit had no row, thus each run parsed it again.
-        if not active_lines and resolved != unit_file:
-            continue
-        original = decode_lines(data)
-
-        # Replace inactive lines with \n to keep the line numbers.
-        #
-        # The range covers the whole file, and not only the lines up to the
-        # last active one.  A range that stopped at max(active_lines) cut
-        # the tail off: measured on a 115-line header, `read_file` stored
-        # 113 lines and then reported 113 as the length of the file.  The
-        # same column backs `search_content`, so a pattern in the tail was
-        # also unreachable.  The tail of a file is inactive whenever it
-        # holds blank lines, or lines of a branch the build does not take.
-        #
-        # The cost is one byte for each line after the last active one, thus
-        # a few bytes for each header.
-        filtered = [
-            original[i - 1] if (i in active_lines) else "\n" for i in range(1, len(original) + 1)
-        ]
-        content = "".join(filtered)
-
         # Insert or update — file rows may not exist for headers-only files.
-        lang = "cpp" if Path(db_path).suffix in CPP_EXTENSIONS else "c"
-        # The time of the file that this pass read, for the row.
+        lang = "cpp" if text.path.suffix in CPP_EXTENSIONS else "c"
         try:
-            file_mtime = resolved.stat().st_mtime
+            file_mtime = text.path.stat().st_mtime
         except OSError:
             file_mtime = 0.0
         # The stored mtime moves forward together with the content: both come
@@ -637,7 +189,7 @@ def _build_filtered_file_content(
         # from, so that the query side sees the change.  A header takes the
         # hash of the text that this pass read: a header without symbols has
         # no other writer, and an old hash beside new text reads as changed
-        # for ever.  That text is the one of the parse (*data*), thus the
+        # for ever.  That text is the one of the parse, thus the
         # content, the hash and the symbols describe one text.
         conn.execute(
             "INSERT INTO files (config_hash, path, language, content, mtime, generated, source_hash) "
@@ -648,39 +200,15 @@ def _build_filtered_file_content(
             "source_hash = CASE WHEN excluded.source_hash = '' "
             "THEN files.source_hash ELSE excluded.source_hash END",
             (
-                config_hash, db_path, lang, content, file_mtime,
+                config_hash, db_path, lang, text.content, file_mtime,
                 int(_is_generated_header(db_path, build_dir_patterns)),
-                "" if resolved == unit_file else hashlib.sha256(data).hexdigest(),
+                "" if text.path == source_file else text.source_hash,
             ),
         )
-        filled += 1
         written.add(db_path)
 
-    filled += _blank_out_inactive_files(
-        conn, config_hash, project_root, changed_headers, written, active_paths,
-        build_dir_patterns, tu=tu, skip_files=skip_files, handles=handles,
-    )
-
-    if filled:
-        log.info("content fill: %d files from TU %s in %.1fs", filled, unit.file.name, _time.monotonic() - _t0)
-    return filled, headers
-
-
-def _all_have_text(
-    conn, config_hash: str, project_root: Path, header_files: list[tuple[str, str]],
-) -> bool:
-    """Tell if the index holds a text for each header of *header_files*, the headers of one parse.
-
-    A header of 0 bytes, or one that no unit compiles a line of, never has
-    one.  Then the content pass runs, which costs one walk of the unit.  Only
-    a unit that owns nothing gets here, not even its source file.
-    """
-    return all(
-        (row := conn.execute(
-            "SELECT content != '' FROM files WHERE config_hash=? AND path=?",
-            (config_hash, _normalize_file_path(path, project_root)),
-        ).fetchone()) is not None and row[0]
-        for path, _ in header_files
+    return len(written) + _blank_out_inactive_files(
+        conn, config_hash, changed_headers, written, texts.files, build_dir_patterns,
     )
 
 
@@ -689,29 +217,19 @@ def _changed_header_rows(
     config_hash: str,
     project_root: Path,
     header_files: list[tuple[str, str]],
-) -> dict[str, tuple[str, str]]:
-    """Return ``{db_path: (abs_path, current_hash)}`` for headers gone stale.
+) -> dict[str, str]:
+    """Return ``{db_path: current_hash}`` for headers gone stale.
 
     A header qualifies when the index holds text for it AND a ``source_hash``
-    that disagrees with the file on disk.  Without a stored hash there is
+    that disagrees with the text of the parse.  Without a stored hash there is
     nothing to compare, and rewriting on that basis alone would touch every
     header on every parse.  Without stored text there is nothing that could
     be serving a stale answer — the content loop owns the fill for those.
 
-    One indexed lookup per header and no file read: the current hash arrived
-    with *header_files*, which ``_build_filtered_file_content`` computes for
-    the manifest on every path, including the fast one.
-
-    The absolute path rides along because the blank-out pass has to read the
-    file: rebuilding it from *db_path* would depend on whether *project_root*
-    arrived resolved, and _normalize_file_path resolves before it compares.
-    The path that produced the key is the one that opens the file.
-
-    Two callers, one question: the fast-path return may not be taken while
-    this is non-empty, and the blank-out pass works from it.  Asking twice
-    would read the same rows twice.
+    One indexed lookup per header and no file read: the current hash is the
+    one of the text that the parse read (``_prepare.UnitTexts``).
     """
-    changed: dict[str, tuple[str, str]] = {}
+    changed: dict[str, str] = {}
     for header_path, current_hash in header_files:
         db_path = _normalize_file_path(header_path, project_root)
         row = conn.execute(
@@ -723,22 +241,17 @@ def _changed_header_rows(
         stored_hash = row[1]
         if not stored_hash or stored_hash == current_hash:
             continue
-        changed[db_path] = (header_path, current_hash)
+        changed[db_path] = current_hash
     return changed
 
 
 def _blank_out_inactive_files(
     conn,
     config_hash: str,
-    project_root: Path,
-    changed_headers: dict[str, tuple[str, str]],
+    changed_headers: dict[str, str],
     written: set[str],
-    active_paths: set[str],
+    files: Mapping[str, FileText],
     build_dir_patterns: list[str] | None,
-    *,
-    tu: Any,
-    skip_files: frozenset[str] | None,
-    handles: Mapping[Path, Any] | None = None,
 ) -> int:
     """Refresh a header the parse read that produced no active line.
 
@@ -749,25 +262,21 @@ def _blank_out_inactive_files(
     edit, read_file served that text, and search_content still matched words
     the file no longer held.
 
-    The domain of this pass is smaller than it was.  A header that an edit
-    reduced to comments and pragmas used to reach it, because a comment
-    carried no active line; ``_token_lines_of_files`` now gives it one, thus
-    the content loop stores the comments and this pass leaves the file
-    alone.  ``active_paths`` deliberately stays out of that change — see the
-    comment where the caller builds it.
+    The domain of this pass is a header with no active line.  A header that
+    an edit reduced to comments and pragmas has a text of its own, and the
+    store writes it when the unit owns the header or the index holds none.
 
     The right text is the all-blank form.  The filter keeps line numbers
     and blanks every inactive line; here every line is inactive, thus the
     content becomes one newline per line of the file.  Storing "" instead
     would be wrong: an empty content column means "not filled yet" to the
-    ``remaining`` count and to the loop's own skip test, so the file would
-    be re-read on every parse for ever.
+    test of the store loop and to the backfill of the index run.
 
     TWO exclusions, and both are necessary:
 
     * *written* — the content loop already put the current text there.
-    * *active_paths* — this parse saw an active line in the file, thus it
-      is not a header that produced none, whatever the loop then did with
+    * ``FileText.has_code`` — this parse saw a line of code in the file, thus
+      it is not a header that produced none, whatever the loop then did with
       it.  This is the check the function used to lack: it took the absence
       of a path from *written* as proof of no active line, and the loop
       leaves a file out of *written* for a second reason — it already has
@@ -776,42 +285,28 @@ def _blank_out_inactive_files(
       it is not the empty string, so the fill test on the next parse skips
       the file for ever.
 
-    A THIRD exclusion: *skip_files*, the headers that an earlier unit of
-    this run owns.  This parse did not walk such a header, thus it saw no
-    active line in it, and its hash differs from the row when the operator
-    saved the header between the two parses.  The pass then blanked a
-    header that holds code and gave its row the hash of the new text,
-    beside the symbols that the owner stored from the old one.
+    A THIRD exclusion: a file that is not in *files*, the texts of the
+    parse.  An earlier unit of this run owns it (the skip set).  This parse
+    did not walk such a header, thus it saw no active line in it, and its
+    hash differs from the row when the operator saved the header between the
+    two parses.  The pass then blanked a header that holds code and gave its
+    row the hash of the new text, beside the symbols that the owner stored
+    from the old one.
 
     *changed_headers* already holds only headers whose stored hash
     disagrees with the text of the parse, so an unchanged one costs nothing
-    here.  The line count is the one of that text, from *tu*, for the
-    reason that ``_parsed_text.py`` gives.
+    here.  The line count is the one of that text, for the reason that
+    ``_parsed_text.py`` gives.
     """
-    # Local, like the one in _build_filtered_file_content: manifest imports
-    # from this module, thus a module-level import would close a cycle.
-    from fw_context_mcp.indexer.manifest import _is_generated_header
-
     refreshed = 0
-    for db_path, (header_path, current_hash) in changed_headers.items():
-        if db_path in written or db_path in active_paths or (skip_files and header_path in skip_files):
+    for db_path, current_hash in changed_headers.items():
+        text = files.get(db_path)
+        if text is None or db_path in written or text.has_code or not text.line_count:
             continue
-
-        resolved = Path(header_path)
-        # The handle of the parse (*handles*, see _build_filtered_file_content),
-        # and a lookup by the path only for a caller without the map.
-        handle = (handles or {}).get(resolved) or file_of_parse(tu, header_path)
-        data = parsed_bytes(tu, handle)
-        if data is None:
-            continue
-        line_count = len(decode_lines(data))
         try:
-            file_mtime = resolved.stat().st_mtime
+            file_mtime = text.path.stat().st_mtime
         except OSError:
             continue
-        if not line_count:
-            continue
-
         lang = "cpp" if Path(db_path).suffix in CPP_EXTENSIONS else "c"
         conn.execute(
             "INSERT INTO files (config_hash, path, language, content, mtime, generated, source_hash) "
@@ -821,7 +316,7 @@ def _blank_out_inactive_files(
             "generated = MAX(files.generated, excluded.generated), "
             "source_hash = excluded.source_hash",
             (
-                config_hash, db_path, lang, "\n" * line_count, file_mtime,
+                config_hash, db_path, lang, "\n" * text.line_count, file_mtime,
                 int(_is_generated_header(db_path, build_dir_patterns)),
                 current_hash,
             ),
@@ -834,24 +329,21 @@ def _store_symbol_rows(
     conn: sqlite3.Connection,
     config_hash: str,
     syms: list,
+    bodies: list[str],
     file_id_cache: dict[str, int],
     project_root: Path,
     vendor_patterns: list[str],
     project_patterns: list[str],
-    skipped: dict[Path, set[int]],
     build_dir_patterns: list[str] | None = None,
     file_hashes: Mapping[Path, str] | None = None,
-    tu: Any = None,
 ) -> tuple[int, dict[int, int]]:
     """Build and batch-insert symbol rows for one TU.
 
     Returns ``(syms_added, file_proj)`` where *file_proj* maps
     ``file_id → max(is_project)`` across all files touched by this TU.
 
-    *skipped* maps the resolved path of a file to the lines that the
-    preprocessor did not take, from ``collect_skipped_lines``.  The stored
-    body of a symbol drops those lines.  An empty map stores every body
-    complete, which is what a TU with no inactive branch needs.
+    *bodies* holds the text of each symbol of *syms*, in the same order
+    (``_prepare._bodies``): empty for a declaration.
 
     The caller uses *file_proj* to update ``files.is_project`` —
     a file that hosts both project and vendor symbols is treated as
@@ -884,8 +376,7 @@ def _store_symbol_rows(
     *file_hashes* maps the resolved path of each file of the parse to the
     hash of the text that the parse read (``_parsed_text.parsed_hashes``).
     A file that is not in it gets ``""``, and ``upsert_file`` then keeps the
-    stored hash.  *tu* is that parse: the bodies come from the text that it
-    read (``_cached_read_lines``).
+    stored hash.
     """
     from .sdk_detect import classify_key
 
@@ -897,7 +388,7 @@ def _store_symbol_rows(
     keys: dict[str, str] = {}
     resolved_paths: dict[str, Path] = {}
     classes: dict[str, int] = {}
-    for s in syms:
+    for s, body in zip(syms, bodies, strict=True):
         sym_file = s.file
         normalized_sym_file = keys.get(sym_file)
         if normalized_sym_file is None:
@@ -938,27 +429,6 @@ def _store_symbol_rows(
         # system paths) cannot match project_patterns — they default to
         # is_project=0 unless a broad project_pattern catches them.
         is_proj = classes[sym_file]
-        # ── Extract function body for definitions ──
-        # Bodies are stored in the DB to power search_bodies (FTS5 over
-        # function implementations).  Declarations (is_definition=False)
-        # store an empty body — only definitions have executable code.
-        # _cached_read_lines reuses file content across symbols in the
-        # same file, avoiding repeated disk I/O, and gives the text of the
-        # parse (*tu*): the extents below are lines of that text.
-        #
-        # `end_line >= s.line` takes the one-line definition too — the inline
-        # accessor of an embedded header.  `_read_body` gives the reason and
-        # the count.
-        body = ""
-        if s.is_definition and s.end_line >= s.line:
-            file_lines = _cached_read_lines(s.file, tu)
-            if file_lines is not None:
-                # The skipped map is keyed by the canonical path
-                # (skipped_ranges), and resolved_sym is that path.
-                body = _read_body(
-                    file_lines, s.line, s.end_line,
-                    skipped.get(resolved_sym, frozenset()),
-                )
         fid = file_id_cache[normalized_sym_file]
         # Track the highest is_project value per file — files hosting any
         # project symbol get is_project=1 even if they also contain
@@ -1194,17 +664,19 @@ def store_symbols_for_unit(
     vendor_patterns: list[str] | None = None,
     project_patterns: list[str] | None = None,
     index_refs: bool = False,
-    pre_parsed: ExtractionResult | None = None,
+    *,
+    prepared: PreparedUnit,
     existing_files: dict[str, tuple[int, float]] | None = None,
     hashes=None,
     build_dir_patterns: list[str] | None = None,
-    skip_files: frozenset[str] | None = None,
     listing: tuple[str, str] | None = None,
-) -> tuple[int, int, list[dict] | None]:
-    """Parse one translation unit and store its symbols + refs in the DB.
+) -> tuple[int, int, list[dict]]:
+    """Store the symbols, the refs and the texts of one parsed translation unit in the DB.
+
+    *prepared* is what the parse gave (``_prepare.prepare_unit``).  This
+    function needs no libclang, and the caller parses outside the write lock.
 
     Handles:
-    - Running libclang ``extract_all`` (unless *pre_parsed* is provided)
     - Managing file_id cache and mtimes
     - Deleting old symbols for the TU
     - Building and inserting symbol rows with ``is_project`` computed from
@@ -1212,12 +684,9 @@ def store_symbols_for_unit(
     - Building and inserting reference rows
     - Updating ``files.is_project`` for all files touched by this TU
 
-    Returns ``(symbols_added, refs_added, headers)`` where *headers* is a
-    list of ``{path, hash, generated}`` dicts for included header files,
-    collected during the ifdef-filtered content pass.  The list can be
-    empty: a TU can include no header that this pass records.  *headers*
-    is None when the TU failed to parse: then nothing is known about its
-    headers, and its manifest entry must not say that the TU is current.
+    Returns ``(symbols_added, refs_added, headers)`` where *headers* is the
+    list of ``{path, hash, generated}`` dicts of the included header files.
+    It can be empty: a TU can include no header.
 
     *conn* must be open; the caller is responsible for transactions.
 
@@ -1225,13 +694,6 @@ def store_symbols_for_unit(
     wildcard) used to compute ``is_project`` for each symbol and file.
     Patterns must already be normalized (``third_party`` → ``third_party/%``).
     ``project_patterns`` take priority over ``vendor_patterns``.
-
-    *pre_parsed* is an optional ``ExtractionResult`` from a prior
-    ``extract_all`` call.  When provided, the libclang parse step is skipped
-    entirely, which lets callers parse outside the write lock.  It must be the
-    dataclass: its ``newly_seen_files`` is what tells the cleanup which files
-    this parse owns, and a caller that cannot supply that has no business
-    skipping the parse.
 
     *existing_files* is an optional ``{path: (file_id, mtime)}`` dict
     from ``get_file_mtimes()``.  When provided (bulk indexing path), it
@@ -1245,9 +707,6 @@ def store_symbols_for_unit(
     times with the same flags has two keys (``number_listings``).  Without
     *listing*, nothing is recorded.
     """
-    from fw_context_mcp.indexer._odr import load_type_decisions
-    from fw_context_mcp.indexer.symbols import extract_all
-
     if vendor_patterns is None:
         vendor_patterns = []
     if project_patterns is None:
@@ -1260,96 +719,15 @@ def store_symbols_for_unit(
     except OSError:
         current_mtime = 0.0
 
-    # Parse, or use the caller's ExtractionResult.
-    #
-    # This used to accept three positional tuple shapes as well, for callers
-    # that predated the dataclass.  Nothing in the package passed one; the only
-    # users were tests, and the 5-tuple shape had become actively wrong — it
-    # carried no macros, so it read as "this parse found none" and the cleanup
-    # cleared the stored ones with nothing to put back.
-    tu = None
-    newly_seen: set[str] = set()
-    if pre_parsed is not None:
-        result = pre_parsed
-        tu = result.tu
-        syms = result.symbols
-        refs = result.references
-        inheritance = result.inheritance
-        overrides = result.overrides
-        macros = result.macros
-        slots = result.slots
-        internal_decls = result.internal_decls
-        # Every file whose cursors this parse walked — the set this TU owns in
-        # this run.  Headers already claimed by an earlier TU are absent
-        # (skip_files excluded their subtrees).  Drives stale-row deletion and
-        # the content refresh below.
-        newly_seen = set(result.newly_seen_files or ())
-    else:
-        # ── Run libclang parse inside the write lock ──
-        # Two types of exceptions are handled differently:
-        #   - sqlite3.Error: always fatal — the DB is likely corrupt,
-        #     and continuing would produce an incomplete index.
-        #   - RuntimeError / TranslationUnitLoadError with "unable to open
-        #     database file": a known error from clang's module cache
-        #     when the DB exceeds OS limits — fatal for the same reason.
-        #   - Other RuntimeError / TranslationUnitLoadError: transient
-        #     parse failures (corrupt PCH, missing include path, OOM
-        #     during parse) — log and skip this TU; the indexer continues
-        #     with the remaining TUs.
-        try:
-            # The decisions of the build about the places of the types: the
-            # rows of this unit must agree with the rows of the other units
-            # (_odr.py).
-            result = extract_all(
-                unit,
-                with_refs=index_refs,
-                return_tu=True,
-                skip_files=set(skip_files) if skip_files else None,
-                decisions=load_type_decisions(conn, config_hash),
-            )
-            tu = result.tu
-            syms = result.symbols
-            refs = result.references
-            inheritance = result.inheritance
-            overrides = result.overrides
-            macros = result.macros
-            slots = result.slots
-            internal_decls = result.internal_decls
-            # Every file whose cursors this parse walked — the set this TU
-            # owns in this run.  Headers already claimed by an earlier TU are
-            # absent (skip_files excluded their subtrees).  Drives stale-row
-            # deletion and the content refresh below.
-            newly_seen = set(getattr(result, "newly_seen_files", ()) or ())
-        except sqlite3.Error:
-            log.error("Fatal DB error parsing %s — stopping indexer", unit.file.name)
-            raise
-        except (RuntimeError, TranslationUnitLoadError) as exc:
-            msg = str(exc)
-            if "unable to open database file" in msg:
-                log.error("Fatal DB error parsing %s: %s — stopping indexer", unit.file.name, exc)
-                raise
-            log.warning("skip TU %s: %s", unit.file.name, exc)
-            # None and not []: an empty list says "no header", and the
-            # manifest then records this TU as current, thus no later run
-            # would parse it again.
-            return 0, 0, None
-
-    # ── Lines the preprocessor skipped, for every file of this TU ──
-    # The stored body of a symbol must hold only the code that compiles.
-    # One C call for each TU serves every body below.
-    #
-    # A caller that gives an ExtractionResult without a TU (return_tu=False)
-    # leaves this map empty, and the bodies then keep their inactive #ifdef
-    # blocks.  Nothing in the package does that: the index run, reindex_file
-    # and the branch above ask for the TU.  reindex_file did not, until the
-    # hashes below needed it, and its bodies kept every branch.  The fallback
-    # stays silent rather than stop the run.
-    skipped = result.skipped if result.skipped is not None else collect_skipped_lines(tu) if tu is not None else {}
+    result = prepared.result
+    syms = result.symbols
+    refs = result.references
+    slots = result.slots
     # The hash of the text that this parse read, for each file of the TU.
     # Every row below takes its hash from here, and none from the disk: a
     # file saved after the parse must not give its new hash to the symbols
-    # of its old text.  Without a TU nothing is known about that text.
-    file_hashes = parsed_hashes(tu, unit.file.resolve()) if tu is not None else {}
+    # of its old text.
+    file_hashes = prepared.file_hashes
 
     # ── Resolve known files for this TU ──
     # When the caller provides *existing_files* (bulk indexing path), use it
@@ -1361,16 +739,13 @@ def store_symbols_for_unit(
     else:
         known = get_file_mtimes(conn, config_hash)
 
-    # ── Clear body cache per TU — fresh reads for each translation unit ──
-    _clear_body_cache()
-
     # ── Files this parse owns: the TU plus the headers it claimed ──
     # Symbol rows for a header live under the HEADER's file_id, not the TU's.
     # Deleting by the TU's file_id alone leaves them behind, and the fresh
     # rows then lose the ON CONFLICT(config_hash, usr) race in
     # insert_symbols_batch — a header definition would keep its first-index
     # line numbers forever and a deleted declaration would never disappear.
-    claimed_paths = {_normalize_file_path(p, project_root) for p in newly_seen}
+    claimed_paths = {_normalize_file_path(p, project_root) for p in result.newly_seen_files}
     owned_paths = set(claimed_paths)
     # The source file too, also when the parse found no cursor in it (an
     # emptied file must lose its rows).  But not when an earlier listing of
@@ -1387,7 +762,7 @@ def store_symbols_for_unit(
     owned_elsewhere = normalized_tu_path not in claimed_paths and owned_by_another_file(
         conn, config_hash, normalized_tu_path,
     )
-    if not skip_files or file_path not in skip_files:
+    if not prepared.source_is_skipped:
         if not owned_elsewhere:
             owned_paths.add(normalized_tu_path)
         else:
@@ -1482,9 +857,9 @@ def store_symbols_for_unit(
 
     if syms:
         syms_added, file_proj = _store_symbol_rows(
-            conn, config_hash, syms, file_id_cache, project_root,
-            vendor_patterns, project_patterns, skipped, build_dir_patterns,
-            file_hashes=file_hashes, tu=tu,
+            conn, config_hash, syms, prepared.bodies, file_id_cache, project_root,
+            vendor_patterns, project_patterns, build_dir_patterns,
+            file_hashes=file_hashes,
         )
         # Update files.is_project for all files touched by this TU.
         # Using ``is_project < ip`` ensures a file that was previously
@@ -1533,46 +908,41 @@ def store_symbols_for_unit(
 
     # The definitions of the functions with internal linkage that the unit
     # names (indexer/_internal_usrs.py), owned by the main file of the unit.
-    if index_refs and internal_decls:
+    if index_refs and result.internal_decls:
         conn.executemany(
             "INSERT INTO internal_decls (config_hash, usr, name, decl_file, line, col, from_file)"
             " VALUES (?,?,?,?,?,?,?)",
             [
                 (config_hash, usr, decl.name, _rel(decl.file), decl.line, decl.column, normalized_tu_path)
-                for usr, decl in sorted(internal_decls.items())
+                for usr, decl in sorted(result.internal_decls.items())
             ],
         )
 
     # Inheritance
-    if inheritance:
-        inheritance_rows = [(config_hash, i.derived_usr, i.base_usr, i.access, int(i.is_virtual)) for i in inheritance]
+    if result.inheritance:
+        inheritance_rows = [(config_hash, i.derived_usr, i.base_usr, i.access, int(i.is_virtual)) for i in result.inheritance]
         insert_inheritance_batch(conn, inheritance_rows)
 
     # Overrides, from the compiler (indexer/_overrides.py).  The rows of
     # the methods of the owned files went with their symbols
     # (``_delete_rows_owned_by``).
-    if overrides:
-        insert_overrides_batch(conn, [(config_hash, derived, base) for derived, base in overrides])
+    if result.overrides:
+        insert_overrides_batch(conn, [(config_hash, derived, base) for derived, base in result.overrides])
 
     # Macros
     _t_macros = time.monotonic()
     _store_macros_for_unit(
-        conn, config_hash, macros, file_path, normalized_tu_path,
+        conn, config_hash, result.macros, file_path, normalized_tu_path,
         current_mtime, tu_file_id, file_id_cache, project_root,
         file_hashes=file_hashes,
     )
     _t_macros = time.monotonic() - _t_macros
 
-    # Fill files.content with ifdef-filtered content (tokenization pass)
+    # Fill files.content with the ifdef-filtered texts of the parse.
     _t_content = time.monotonic()
-    _, headers = _build_filtered_file_content(
-        conn, unit, config_hash, project_root, build_dir_patterns=build_dir_patterns, existing_tu=tu,
-        skip_files=skip_files, refresh_paths=owned_paths,
-        # Only when the TU below is the one this map came from.  With no
-        # `tu` the callee parses its own, and the empty map that `skipped`
-        # holds in that case would turn the filter off for every file of it.
-        skipped=skipped if tu is not None else None,
-        cursors=result.cursors,
+    store_texts(
+        conn, config_hash, project_root, Path(file_path), prepared.texts,
+        refresh_paths=owned_paths, build_dir_patterns=build_dir_patterns,
     )
     _t_content = time.monotonic() - _t_content
 
@@ -1581,4 +951,4 @@ def store_symbols_for_unit(
             "store_symbols_for_unit %s: macros=%.2fs content_fill=%.2fs", Path(file_path).name, _t_macros, _t_content
         )
 
-    return syms_added, refs_added, headers
+    return syms_added, refs_added, prepared.texts.headers
