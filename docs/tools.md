@@ -3483,7 +3483,8 @@ index run must parse again (`needs_reparse`). An index run or a
 (it keeps the rows of its last parse, thus the index is not current until
 a parse succeeds, also when a parse with the same input fails again), a
 unit that includes a header that another unit parsed again, and a unit of
-a changed place of a C++ type. This count does not hold a change of
+a changed place of a C++ type. The count also holds a unit whose last
+parse did not find a header, when that header is there now. This count does not hold a change of
 `compile_commands.json` or a new source file: `reindex_reasons` names
 them.
 
@@ -3493,8 +3494,9 @@ error: `units`, `errors` (the sum of the errors), `fatal_units`, and
 `{file, error, fatal}`. `error` holds the first error, and also its file
 name and line when the diagnostic has a location. After a fatal error the compiler stops, thus symbols and
 calls of that unit can be missing. `index_message` then gives a warning.
-A reindex gives the same result, because it parses with the same flags
-and headers. A non-fatal error leaves the parse complete. A unit that libclang did not load is not in the
+A reindex gives the same result until the flags or the headers of the
+unit are repaired. When a missing header is there again, the next index
+run parses the unit. A non-fatal error leaves the parse complete. A unit that libclang did not load is not in the
 counts, and the index log names it (`skip TU`). A file that `compile_commands.json` lists more than once
 counts once, with the values of the listing that the last run parsed.
 `parse_errors` is `null` for an index of an older row format, because its

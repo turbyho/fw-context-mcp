@@ -103,6 +103,7 @@ from .db import (
     upsert_project,
     write_lock,
 )
+from .manifest import fatal_fields
 from .ops import _build_filtered_file_content, _normalize_file_path
 
 if TYPE_CHECKING:
@@ -404,7 +405,7 @@ def _checkpoint_manifest(
     config_hash: str,
     scope: list[str] | None,
     reparsed_tus: dict[int, str],
-    fatal_listings: set[int],
+    fatal_listings: dict[int, dict],
     transient_defines: Collection[str],
     reached: int,
     flags_hashes: list[str],
@@ -563,13 +564,20 @@ def _tus_to_requeue(
     manifest: dict,
     stale_headers: set[str],
     project_root: Path,
+    fatal_rows: Collection[str] = (),
 ) -> frozenset[str]:
     """Return the normalized TU paths that are parsed again whatever their entry says.
 
-    Two sources, and the union of them:
+    Four sources, and the union of them:
 
-    - a TU that includes a header whose content changed, and
-    - a TU whose entry carries ``needs_reparse``.
+    - a TU that includes a header whose content changed,
+    - a TU whose entry carries ``needs_reparse``,
+    - a TU whose last parse did not find a header that is there now
+      (``manifest.tus_with_found_header``), and
+    - a TU of *fatal_rows* (the files whose row says that the parse stopped
+      at a fatal error) without an entry that says so.  An older version
+      wrote its entry, which does not name the missing header, thus nothing
+      can tell that the header came back.  One parse gives the record.
 
     The second source must be read even when *stale_headers* is empty.  That
     is the whole point of the mark: another unit's re-parse already wrote the
@@ -577,13 +585,20 @@ def _tus_to_requeue(
     pass looks for is gone.  Built inside an ``if stale_headers:`` the set
     stays empty and the mark reaches nothing.
     """
-    from .manifest import tus_affected_by_headers
+    from .manifest import PARSE_FATAL, tus_affected_by_headers, tus_with_found_header
 
+    entries = manifest.get("entries", [])
     flagged = {
-        e["file"] for e in manifest.get("entries", []) if e.get("needs_reparse")
+        e["file"] for e in entries if e.get("needs_reparse")
     }
     from_headers = tus_affected_by_headers(manifest, stale_headers)
-    affected = from_headers | flagged
+    found = tus_with_found_header(manifest)
+    if found:
+        log.info("%d TU(s) queued for reparse: a header that their last parse did not find is there now", len(found))
+    without_record = set(fatal_rows).intersection(e["file"] for e in entries) - {
+        e["file"] for e in entries if e.get(PARSE_FATAL)
+    }
+    affected = from_headers | flagged | found | without_record
     if not affected:
         return frozenset()
 
@@ -719,7 +734,7 @@ def _store_units_again(
     decisions: list[UnitDecision],
     tu_headers: dict[int, list[dict]],
     reparsed_tus: dict[int, str],
-    fatal_listings: set[int],
+    fatal_listings: dict[int, dict],
     project_root: Path,
     db_path: Path,
     index_refs: bool,
@@ -766,10 +781,9 @@ def _store_units_again(
             tu_headers[index] = headers
             reparsed_tus[index] = decision.hashes[0]
             # This parse replaces the one of the loop, also its result.
+            fatal_listings.pop(index, None)
             if parsed is not None and parsed.parse_fatal:
-                fatal_listings.add(index)
-            else:
-                fatal_listings.discard(index)
+                fatal_listings[index] = fatal_fields(parsed)
     return stored, failed
 
 
@@ -782,7 +796,7 @@ def _settle_shadowed_symbols(
     failed: set[str],
     tu_headers: dict[int, list[dict]],
     reparsed_tus: dict[int, str],
-    fatal_listings: set[int],
+    fatal_listings: dict[int, dict],
     project_root: Path,
     db_path: Path,
     index_refs: bool,
@@ -851,7 +865,7 @@ def _settle_odr_merge(
     unit_headers: dict[str, set[str]],
     tu_headers: dict[int, list[dict]],
     reparsed_tus: dict[int, str],
-    fatal_listings: set[int],
+    fatal_listings: dict[int, dict],
     manifest_lookup: dict[str, list[dict]] | None,
     project_root: Path,
     db_path: Path,
@@ -1539,7 +1553,12 @@ def run(
         stale_headers = collect_stale_headers(
             manifest, project_root, hash_cache=header_hash_cache
         )
-        header_stale_tus = _tus_to_requeue(manifest, stale_headers, project_root)
+        fatal_rows = {
+            row["path"] for row in conn.execute(
+                "SELECT path FROM files WHERE config_hash = ? AND parse_fatal = 1", (config_hash,),
+            )
+        }
+        header_stale_tus = _tus_to_requeue(manifest, stale_headers, project_root, fatal_rows)
 
     # ── The places of C++ types (indexer/_odr.py) ──
     # The decisions that the rows of the build follow (the merged
@@ -1586,9 +1605,9 @@ def run(
     # the evidence that the index is behind — and it takes this source
     # hash, not one read at the end of the run.
     reparsed_tus: dict[int, str] = {}
-    # The positions of the re-parsed listings whose parse stopped at a fatal
-    # error: their header lists can be too short (manifest.PARSE_FATAL).
-    fatal_listings: set[int] = set()
+    # The entry fields of each re-parsed listing whose parse stopped at a
+    # fatal error, by position (manifest.fatal_fields).
+    fatal_listings: dict[int, dict] = {}
     # The normalized path of each unit whose parse or store failed in this
     # run: it keeps its old rows, thus a unit of odr_pending stays pending.
     failed_tus: set[str] = set()
@@ -1853,7 +1872,7 @@ def run(
                 # symbols now match the headers it just read.
                 reparsed_tus[i] = hashes[0]
                 if parsed_data is not None and parsed_data.parse_fatal:
-                    fatal_listings.add(i)
+                    fatal_listings[i] = fatal_fields(parsed_data)
                 # An empty list too: a TU with no recorded header still gets
                 # its entry, with its source hash.  Without one, the entry of
                 # the preliminary manifest stayed, with an empty source hash,

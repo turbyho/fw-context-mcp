@@ -28,10 +28,14 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING
 
+from fw_context_mcp.indexer._missing_include import headers_in, is_there_now, search_directories
 from fw_context_mcp.indexer.compile_commands import _DROP_WITH_ARG, load_entries
 from fw_context_mcp.indexer.config_hash import (
     _TRANSIENT_DROP,
@@ -40,6 +44,9 @@ from fw_context_mcp.indexer.config_hash import (
 )
 from fw_context_mcp.path_key import canonical_path, index_key, key_path
 from fw_context_mcp.utils import compute_source_hash, write_text_atomic
+
+if TYPE_CHECKING:
+    from fw_context_mcp.indexer.symbols import ExtractionResult
 
 log = logging.getLogger(__name__)
 
@@ -50,12 +57,54 @@ log = logging.getLogger(__name__)
 # ``arg_sets`` table and has each entry reference them.
 MANIFEST_FORMAT = "fw-context-manifest/2"
 
-#: The key of an entry whose last parse stopped at a fatal error, for example
-#: at a header that is not there.  clang reads no include after it, thus the
-#: header list of the entry can be too short.  The entry holds it, not only the
+#: The key of an entry whose last parse had a fatal error, for example a
+#: header that is not there.  The header list of the entry can then be too
+#: short: it names neither the missing header nor the headers that it includes.  The entry holds it, not only the
 #: ``files`` row: a build can list one file more than once with other flags,
 #: and the row has the result of the listing that was parsed last.
 PARSE_FATAL = "parse_fatal"
+
+#: The key of the headers that the last parse of an entry did not find
+#: (``_missing_include``).  The return of one makes the unit stale.
+MISSING_INCLUDES = "missing_includes"
+
+
+def fatal_fields(result: ExtractionResult) -> dict:
+    """Return the fields of an entry whose parse gave *result*: none when it had no fatal error."""
+    if not result.parse_fatal:
+        return {}
+    if not result.missing_includes:
+        return {PARSE_FATAL: True}
+    return {PARSE_FATAL: True, MISSING_INCLUDES: result.missing_includes}
+
+
+def tus_with_found_header(manifest: dict) -> set[str]:
+    """Return ``entry["file"]`` for every unit with a missing header that is there now.
+
+    The header list of such a unit cannot name the header, thus no hash
+    tells that it came back.  Only an entry with the record costs a look at
+    the disk, and the entries of a build mostly have none.
+    """
+    found: set[str] = set()
+    # Many units of a build miss the same header with the same flags.
+    in_search: dict[tuple[int | None, str], list[str]] = {}
+    # A build has some hundred search directories, and with an SDK that is
+    # offline most of them are gone: a gone directory holds no header.
+    searched: dict[int | None, list[str]] = {}
+    for entry in manifest.get("entries", []):
+        arg_set = entry.get("arg_set")
+        for missing in entry.get(MISSING_INCLUDES) or ():
+            if arg_set not in searched:
+                searched[arg_set] = [
+                    d for d in search_directories(tu_arguments(manifest, entry)) if os.path.isdir(d)
+                ]
+            key = (arg_set, missing["name"])
+            if key not in in_search:
+                in_search[key] = headers_in(searched[arg_set], missing["name"])
+            if is_there_now(missing, in_search[key]):
+                found.add(entry["file"])
+                break
+    return found
 
 
 def resolve_headers(entry: dict, header_table: dict[str, dict] | None) -> list[dict]:
@@ -1404,7 +1453,7 @@ def update_entry(
     *,
     flags_hash: str,
     arguments: list[str],
-    parse_fatal: bool = False,
+    fatal: Mapping[str, object] = MappingProxyType({}),
 ) -> None:
     """Update a single translation unit's entry in the manifest in-place.
 
@@ -1414,9 +1463,9 @@ def update_entry(
     the two fields must describe the same flags), and the entry's header
     path list, and removes ``needs_reparse``: the parse is the reparse that
     the mark asked for, and check_tu_staleness reads a marked entry as stale
-    whatever its hashes say.  *parse_fatal* says that the parse stopped at a
-    fatal error (:data:`PARSE_FATAL`).  *header_records* carries the ``{hash,
-    generated}`` records for those paths and is merged into the manifest's
+    whatever its hashes say.  *fatal* holds the fields of a parse that
+    had a fatal error (:func:`fatal_fields`).  *header_records* carries the
+    ``{hash, generated}`` records for those paths and is merged into the manifest's
     shared ``headers`` map; a re-parse that discovered a header no other TU
     has seen must contribute its record, or the path would resolve with an
     empty hash and stay permanently stale.
@@ -1433,9 +1482,9 @@ def update_entry(
     entries[entry_index]["flags_hash"] = flags_hash
     entries[entry_index]["arg_set"] = _intern_arguments(arguments, manifest.setdefault("arg_sets", []))
     entries[entry_index].pop("needs_reparse", None)
-    entries[entry_index].pop(PARSE_FATAL, None)
-    if parse_fatal:
-        entries[entry_index][PARSE_FATAL] = True
+    for key in (PARSE_FATAL, MISSING_INCLUDES):
+        entries[entry_index].pop(key, None)
+    entries[entry_index].update(fatal)
     if header_records:
         merge_header_records(manifest, header_records)
 

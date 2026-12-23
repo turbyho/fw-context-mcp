@@ -264,7 +264,7 @@ def _update_manifest_after_index(
     config_hash: str = "",
     scope: list[str] | None = None,
     reparsed_tus: Mapping[int, str] | None = None,
-    fatal_listings: Collection[int] = (),
+    fatal_listings: Mapping[int, dict] | None = None,
     transient_defines: Collection[str],
     checkpoint_reached: int | None = None,
     flags_hashes: Sequence[str] | None = None,
@@ -308,9 +308,10 @@ def _update_manifest_after_index(
     decision and the parse gets the old hash, and the next run parses it
     once more, which is the safe direction.
 
-    *fatal_listings* holds the positions of the listings whose parse in this
-    run stopped at a fatal error.  Their fresh entries get ``parse_fatal``:
-    see :data:`~fw_context_mcp.indexer.manifest.PARSE_FATAL`.
+    *fatal_listings* holds, by position, the fields of each listing whose
+    parse in this run had a fatal error
+    (:func:`~fw_context_mcp.indexer.manifest.fatal_fields`).  Its fresh entry
+    gets them.
 
     *vendor_patterns* is the EFFECTIVE set this run used — what the builder
     derived plus what the config added.  It is stored so the query layer can
@@ -341,7 +342,6 @@ def _update_manifest_after_index(
     """
     from .manifest import (
         MANIFEST_FORMAT,
-        PARSE_FATAL,
         _collect_headers_from_tokens,
         _intern_arguments,
         _is_generated_header,
@@ -503,7 +503,7 @@ def _update_manifest_after_index(
                     "source_hash": source_hash,
                     "headers": fold_headers(tu_headers[idx], header_table, read_this_run),
                     "flags_hash": _flags_hash(idx, unit),
-                    **({PARSE_FATAL: True} if idx in fatal_listings else {}),
+                    **(fatal_listings or {}).get(idx, {}),
                 }
                 updated += 1
             elif tu_rel in old_entries:

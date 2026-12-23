@@ -933,7 +933,7 @@ def _check_header_staleness(
             if time.monotonic() - ts < _CACHE_TTL_S:
                 return count, []
 
-    from ...indexer.manifest import check_tu_staleness, resolve_headers
+    from ...indexer.manifest import check_tu_staleness, resolve_headers, tus_with_found_header
     from ...indexer.manifest import load as load_manifest
 
     # Find the DB dir from the conn's path
@@ -963,13 +963,15 @@ def _check_header_staleness(
     # Resolved per entry: each entry names its own headers, and *hash_cache*
     # hashes a header that several entries share once.
     header_table = manifest.get("headers")
+    # A header that the last parse did not find: no list names it.
+    found = tus_with_found_header(manifest)
     for entry in manifest.get("entries", []):
         stale, _ = check_tu_staleness(
             entry, project_root,
             hash_cache=hash_cache,
             headers=resolve_headers(entry, header_table),
         )
-        if stale:
+        if stale or entry["file"] in found:
             affected_files[entry["file"]] = None
 
     affected = list(affected_files)

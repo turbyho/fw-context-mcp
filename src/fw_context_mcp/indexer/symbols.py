@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING
 
 from ..path_key import canonical_path
 from ._libclang import cindex as cx
+from ._missing_include import MissingInclude, find_missing_includes
 from ._overrides import VIRTUAL_METHOD_KINDS, extract_overrides
 from ._usr import TypeDecisions, cursor_usr, file_key, odr_place, type_decisions
 from .compile_commands import CompilationUnit
@@ -2643,6 +2644,8 @@ class ExtractionResult:
     parse_errors: int = 0
     parse_fatal: bool = False
     parse_first_error: str = ""
+    # The headers that the parse did not find (indexer/_missing_include.py).
+    missing_includes: list[MissingInclude] = field(default_factory=list)
 
 
 def _parse_diagnostics(tu: cx.TranslationUnit) -> tuple[int, bool, str]:
@@ -2740,13 +2743,19 @@ def _extract_all(
     _t_start = _time.monotonic()
     # The lambdas of an earlier unit are no lambdas of this one.
     _SEEN_LAMBDAS.by_closure = {}
-    tu = _get_index().parse(
-        str(unit.file),
-        args=unit.clang_args,
-        options=cx.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD,
-    )
+
+    def _parse() -> cx.TranslationUnit:
+        return _get_index().parse(
+            str(unit.file),
+            args=unit.clang_args,
+            options=cx.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD,
+        )
+
+    tu = _parse()
     _t_parse = _time.monotonic() - _t_start
     parse_errors, parse_fatal, parse_first_error = _parse_diagnostics(tu)
+    # A missing header is always a fatal error.
+    missing_includes = find_missing_includes(tu, unit.clang_args, unit.directory, _parse) if parse_fatal else []
 
     cwd = unit.directory
 
@@ -2835,6 +2844,7 @@ def _extract_all(
             tu=tu if return_tu else None, symbols=symbols, references=[],
             inheritance=inheritance, macros=macros, overrides=overrides, newly_seen_files=_newly_seen,
             parse_errors=parse_errors, parse_fatal=parse_fatal, parse_first_error=parse_first_error,
+        missing_includes=missing_includes,
         )
         return result
 
@@ -2857,5 +2867,6 @@ def _extract_all(
         inheritance=inheritance, macros=macros, overrides=overrides,
         slots=slots, internal_decls=internal_decls, newly_seen_files=_newly_seen,
         parse_errors=parse_errors, parse_fatal=parse_fatal, parse_first_error=parse_first_error,
+        missing_includes=missing_includes,
     )
     return result

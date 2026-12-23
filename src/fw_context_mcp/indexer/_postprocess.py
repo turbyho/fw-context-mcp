@@ -427,7 +427,7 @@ def _step_update_manifest(conn: sqlite3.Connection, ctx: dict) -> None:
          config_hash=config_hash,
          scope=ctx.get("scope"),
          reparsed_tus=ctx.get("reparsed_tus"),
-         fatal_listings=ctx.get("fatal_listings", ()),
+         fatal_listings=ctx.get("fatal_listings"),
          transient_defines=ctx["transient_defines"],
          flags_hashes=ctx.get("flags_hashes"),
      )
@@ -495,10 +495,9 @@ def _coverage_of_build(conn: sqlite3.Connection, ctx: dict) -> _Coverage | None:
       ``needs_reparse``.  A preliminary entry has no hash and no headers.
       The mark says that the entry and the rows of the unit can differ, or
       that libclang did not load the unit.
-    * The last parse of no listing stopped at a fatal error.  Such a parse
-      reads no include after a header that it does not find, thus its header
-      list is too short, for example when the SDK is on a disk that is
-      offline.  A unit that asks for a header with ``__has_include`` gives no
+    * The last parse of no listing had a fatal error.  A header that the
+      parse did not find, and the headers that it includes, are not in the
+      header list, for example when the SDK is on a disk that is offline.  A unit that asks for a header with ``__has_include`` gives no
       error: without the header it is a complete unit of an other text.
     * The preprocessor read each assembly unit: a unit that failed gives no
       paths.
@@ -595,7 +594,7 @@ def _step_purge_files_outside_build(conn: sqlite3.Connection, ctx: dict) -> None
         log.warning(
             "Coverage purge aborted: %d/%d files (%.1f%%) are outside the build "
             "(threshold %d%%), and the list of the files of the build is not complete: "
-            "a unit did not parse, or its parse stopped at a fatal error.",
+            "a unit did not parse, or its parse had a fatal error.",
             len(stale), len(rows), stale_pct, threshold_pct,
         )
         return
@@ -1491,7 +1490,7 @@ def _run_postprocess(
     defer_cleanup: bool = False,
     header_hash_cache: dict[str, str] | None = None,
     reparsed_tus: Mapping[int, str] | None = None,
-    fatal_listings: Collection[int] = (),
+    fatal_listings: Mapping[int, dict] | None = None,
     transient_defines: Collection[str],
     pending_run: bool = False,
     flags_hashes: list[str] | None = None,
@@ -1562,7 +1561,7 @@ def _run_postprocess(
         "header_hash_cache": header_hash_cache,
         # TUs re-parsed in this run — only they may refresh their manifest entry.
         "reparsed_tus": reparsed_tus,
-        # The re-parsed listings whose parse stopped at a fatal error.
+        # The entry fields of each re-parsed listing whose parse had a fatal error.
         "fatal_listings": fatal_listings,
         # An earlier run of this build stopped after it stored rows.
         "pending_run": pending_run,

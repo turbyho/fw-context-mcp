@@ -593,13 +593,14 @@ class TestUpdateEntry:
 
     def test_the_entry_has_the_fatal_state_of_the_last_parse(self):
         """A list of a parse that stopped can be too short; a later good parse gives the full list."""
-        from fw_context_mcp.indexer.manifest import PARSE_FATAL, update_entry
+        from fw_context_mcp.indexer.manifest import MISSING_INCLUDES, PARSE_FATAL, update_entry
 
         manifest = {"entries": [{"file": "a.c", "source_hash": "old", "headers": []}]}
-        update_entry(manifest, 0, "new", [], flags_hash="f", arguments=[], parse_fatal=True)
-        assert manifest["entries"][0][PARSE_FATAL] is True
+        fields = {PARSE_FATAL: True, MISSING_INCLUDES: [{"name": "a.h", "from": "/p", "seen": []}]}
+        update_entry(manifest, 0, "new", [], flags_hash="f", arguments=[], fatal=fields)
+        assert manifest["entries"][0].items() >= fields.items()
         update_entry(manifest, 0, "newer", ["a.h"], flags_hash="f", arguments=[])
-        assert PARSE_FATAL not in manifest["entries"][0]
+        assert fields.keys().isdisjoint(manifest["entries"][0])
 
     def test_update_out_of_range(self):
         from fw_context_mcp.indexer.manifest import update_entry

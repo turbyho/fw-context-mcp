@@ -526,6 +526,9 @@ def _parse_fatal_note(parse_errors: dict | None) -> str:
 
     Not a reindex reason: a reindex parses with the same flags and headers,
     thus it gives the same error.  The text names what a repair changes.
+    After the repair, the unit is a reason of its own: changed flags change
+    its hash, and a missing header that is there now counts in
+    ``header_affected_tus``.
     """
     if not parse_errors or not parse_errors["fatal_units"]:
         return ""
@@ -533,7 +536,7 @@ def _parse_fatal_note(parse_errors: dict | None) -> str:
     return (
         f" | Parse: {parse_errors['fatal_units']} unit(s) stopped at a fatal error, thus their "
         f"symbols and calls can be missing (first: {first['file']}: {first['error']}). "
-        "A reindex gives the same result: the flags or the headers of these units need a repair"
+        "A reindex gives the same result until the flags or the headers of these units are repaired"
     )
 
 
@@ -2937,9 +2940,9 @@ def _update_manifest_after_reindex(
         from ...indexer._parsed_text import file_of_parse, parsed_hash
         from ...indexer.config_hash import compute_flags_hash
         from ...indexer.manifest import (
-            PARSE_FATAL,
             _intern_arguments,
             _is_generated_header,
+            fatal_fields,
             fold_headers,
             mark_entries_behind,
             merge_header_records,
@@ -3011,7 +3014,7 @@ def _update_manifest_after_reindex(
                     update_entry(
                         manifest_data, slot, source_hash, headers, header_records,
                         flags_hash=flags_hash, arguments=unit.clang_args,
-                        parse_fatal=parsed.parse_fatal,
+                        fatal=fatal_fields(parsed),
                     )
                     refreshed.add(slot)
                 else:
@@ -3029,7 +3032,7 @@ def _update_manifest_after_reindex(
                         "source_hash": source_hash,
                         "headers": headers,
                         "flags_hash": flags_hash,
-                        **({PARSE_FATAL: True} if parsed.parse_fatal else {}),
+                        **fatal_fields(parsed),
                     })
                     refreshed.add(len(manifest_data["entries"]) - 1)
                 entry_index = slot if slot is not None else len(manifest_data["entries"]) - 1

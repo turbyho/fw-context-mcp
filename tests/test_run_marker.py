@@ -76,7 +76,7 @@ def test_a_checkpoint_that_cannot_write_does_not_stop_the_run(tmp_path: Path, mo
         manifest={"entries": []}, units=[], project_root=tmp_path, db_dir=tmp_path,
         compile_commands=tmp_path / "compile_commands.json", updated=1, tu_headers={},
         build_dir_patterns=None, vendor_patterns=[], config_hash="cafe", scope=None,
-        reparsed_tus={}, fatal_listings=set(), transient_defines=(), reached=0, flags_hashes=[],
+        reparsed_tus={}, fatal_listings={}, transient_defines=(), reached=0, flags_hashes=[],
     )
 
     assert "manifest checkpoint not written" in caplog.text
