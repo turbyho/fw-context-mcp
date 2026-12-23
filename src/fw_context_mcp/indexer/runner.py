@@ -48,6 +48,7 @@ from ._postprocess import (
     _build_hotspot_cache,
     _build_pagerank,
     _run_postprocess,
+    full_text_is_damaged,
 )
 from ._unit_processor import (
     UnitDecision,
@@ -76,6 +77,7 @@ from .db import (
     files_to_store_again,
     files_without_owner,
     forget_unit,
+    full_text_in_step,
     get_file_hashes,
     load_ownership,
     load_pending_units,
@@ -84,7 +86,6 @@ from .db import (
     mark_stale_files,
     mark_texts_without_owner,
     open_db,
-    rebuild_fts,
     release_files,
     release_ref_producer,
     renew_embeddings,
@@ -1202,7 +1203,7 @@ def run(
     image: str = "",
     board: str = "",
     build_env: dict[str, str] | None = None,
-    defer_fts: bool = False,
+    defer_fts_check: bool = False,
     defer_cleanup: bool = False,
     transient_defines: Collection[str] = DEFAULT_TRANSIENT_DEFINES,
     record_git: bool = True,
@@ -1543,26 +1544,6 @@ def run(
         log.info("%d unit(s) parsed again for the places of C++ types", len(odr_pending))
         header_stale_tus = header_stale_tus | odr_pending
 
-    # Drop FTS5 content-sync triggers before bulk indexing — each symbol
-    # INSERT/DELETE/UPDATE would otherwise pay per-row FTS index overhead
-    # (~2× write I/O).  The FTS table is rebuilt from scratch in one pass
-    # after all TUs are stored.
-    # If a previous run crashed after drop_fts_triggers() but before
-    # rebuild_fts(), the triggers are missing — repair now so FTS stays
-    # consistent during this run.
-    missing_triggers = False
-    for trigger_name in ("symbols_ai", "files_ai", "macros_ai"):
-        cur = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='trigger' AND name=?",
-            (trigger_name,)
-        )
-        if cur.fetchone() is None:
-            missing_triggers = True
-    if missing_triggers and not defer_fts:
-        log.info("FTS5 triggers missing (possibly from a crashed run) — rebuilding FTS first")
-        rebuild_fts(conn)
-    drop_fts_triggers(conn)
-
     total_syms = 0
     total_refs = 0
     skipped = 0
@@ -1726,8 +1707,15 @@ def run(
     # loop (_settle_left), thus its presence writes the marker too.  The
     # other hand-overs happen after a parse, and the marker is there then.
     marker_written = pending_run or bool(left_at) or any(not decision.unchanged for decision in decisions)
-    if marker_written:
+    # The triggers go before the rows of many units, and the full-text index
+    # is made again in one pass (_postprocess._step_rebuild_fts).  A run that
+    # stores no unit keeps them, and its few writes go into the index, except
+    # when an earlier run left the index incomplete or damaged.  A run over
+    # several builds looks for the damage one time, before its first build.
+    if marker_written or not full_text_in_step(conn) or (not defer_fts_check and full_text_is_damaged(conn)):
         _run_marker.mark_pending(db_path.parent, config_hash)
+        drop_fts_triggers(conn)
+        conn.commit()
     # The second listing of a file with the same flags has a number in its key
     # (number_listings), and it owns nothing: thus each key here holds the
     # flags hash of a manifest entry.
@@ -2043,7 +2031,7 @@ def run(
         image=image,
         board=board,
         scope=scope,
-        defer_fts=defer_fts,
+        defer_fts_check=defer_fts_check,
         defer_cleanup=defer_cleanup,
         header_hash_cache=header_hash_cache,
         reparsed_tus=reparsed_tus,

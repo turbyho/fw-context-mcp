@@ -57,7 +57,6 @@ __all__ = [
     "CURRENT_SCHEMA_VERSION",
     "ROW_FORMAT_PAIRED_WITH",
     "_ensure_column",
-    "drop_fts_triggers",
     "missing_columns",
     "row_format_effect",
     "row_format_is_newer",
@@ -835,8 +834,8 @@ CREATE INDEX IF NOT EXISTS idx_files_config_mtime  ON files(config_hash, path, m
 -- only the tokenized text, while the actual data lives in symbols.  This
 -- avoids duplicating gigabytes of source text.
 -- Triggers keep the FTS index in sync: insert → insert, delete → delete,
--- update → delete-old + insert-new.  These are dropped during bulk indexing
--- (via drop_fts_triggers) and recreated afterward for performance.
+-- update → delete-old + insert-new.  A run that stores units drops them
+-- (drop_fts_triggers) and makes them again afterward, for performance.
 -- name_tokens is included so CamelCase/snake_case token searches work
 -- without regex — "FileSystem" is indexed as "file system".
 -- summary/inputs/outputs enable semantic LLM-generated descriptions to
@@ -1505,6 +1504,14 @@ def _run_data_migrations(conn: sqlite3.Connection) -> None:
     """
     from fw_context_mcp.indexer.db import split_tokens
 
+    from ._fts import drop_fts_triggers
+
+    # The schema made the triggers again, and after a run that stopped, the
+    # full-text tables do not have the rows that a backfill below updates: a
+    # trigger then raises "database disk image is malformed", and no version
+    # opens the database any more.  The rebuild at the end makes the tables
+    # and the triggers again.
+    drop_fts_triggers(conn)
     conn.execute("SAVEPOINT data_migration")
     try:
         # ── file_path backfill ──────────────────────────────────────
@@ -1588,15 +1595,17 @@ def _run_data_migrations(conn: sqlite3.Connection) -> None:
     # ── FTS5 rebuild (post-SAVEPOINT — executescript() issues COMMIT) ──
     # FTS5 tables can get out of sync when triggers were dropped during
     # bulk indexing but not recreated due to a crash.  Rebuilding here
-    # guarantees a fresh, consistent FTS index on every open.
+    # guarantees a fresh, consistent FTS index.  All three: the schema of the
+    # new version made the triggers again, thus after this nothing would tell
+    # that the rows of a stopped run are not in the full-text tables.
     conn.execute("DROP TABLE IF EXISTS file_analysis")
     # The indirect calls and the function pointer stores of an index before
     # the slot facts.  No code reads them, and their rows only take space.
     conn.execute("DROP TABLE IF EXISTS indirect_call_sites")
     conn.execute("DROP TABLE IF EXISTS fp_assignments")
-    from fw_context_mcp.indexer.db import rebuild_fts
+    from ._fts import rebuild_full_text
 
-    rebuild_fts(conn)
+    rebuild_full_text(conn)
 
     # ── Deduplicate refs + create the unique index of a reference site ──
     # One row is one site of one caller: the target, the file, the line,
@@ -1714,28 +1723,3 @@ def _ensure_embeddings_schema(conn: sqlite3.Connection) -> None:
     except sqlite3.Error:
         conn.execute("ROLLBACK")
         raise
-
-
-def drop_fts_triggers(conn: sqlite3.Connection) -> None:
-    """Drop all FTS5 content-sync triggers for symbols, files, and macros.
-
-    Called before bulk indexing to eliminate per-row FTS index overhead.
-    When indexing 50,000+ symbols, each INSERT/UPDATE fires an FTS trigger
-    that tokenizes and indexes the new text — this adds 30-50% to total
-    indexing time.  Dropping the triggers defers FTS population until
-    all TUs are processed, then ``rebuild_fts()`` populates everything
-    in a single pass.
-
-    The triggers are recreated by `rebuild_fts()` which calls
-    ``CREATE TRIGGER IF NOT EXISTS`` — idempotent and safe to call
-    after a crash.
-    """
-    conn.execute("DROP TRIGGER IF EXISTS symbols_ai")
-    conn.execute("DROP TRIGGER IF EXISTS symbols_ad")
-    conn.execute("DROP TRIGGER IF EXISTS symbols_au")
-    conn.execute("DROP TRIGGER IF EXISTS files_ai")
-    conn.execute("DROP TRIGGER IF EXISTS files_ad")
-    conn.execute("DROP TRIGGER IF EXISTS files_au")
-    conn.execute("DROP TRIGGER IF EXISTS macros_ai")
-    conn.execute("DROP TRIGGER IF EXISTS macros_ad")
-    conn.execute("DROP TRIGGER IF EXISTS macros_au")

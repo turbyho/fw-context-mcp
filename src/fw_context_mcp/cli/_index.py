@@ -1191,19 +1191,26 @@ def _run_multi(
     """Orchestrate indexing of all (variant, image) builds.
 
     Builds each variant (sysbuild via ``build_multi``, else per-variant
-    ``build()``), indexes each (variant, image) with deferred FTS/cleanup,
-    then runs the FTS rebuild and per-(variant, image) retention once at the
-    end (§5.8).  A failure in one build does not abort the others.
+    ``build()``) and indexes each (variant, image).  The check of the
+    full-text index and the retention per (variant, image) read the whole
+    database, thus they run once at the end.  Each build makes its own
+    full-text index: a build is searchable when it ends, also when the run
+    stops in a later one.  A failure in one build does not abort the others.
 
     The exit code is 1 when a selected variant of the config has no build, or
     when a build did not index: the command did not do all of its work, and a CI and the
     daemon read only the exit code.  ``args.failed_builds`` names these
     builds, thus the MCP answers about the other builds get no warning.
     """
-    from ..indexer._postprocess import cleanup_old_builds_multi, cleanup_retired_builds
+    from ..indexer._postprocess import (
+        cleanup_old_builds_multi,
+        cleanup_retired_builds,
+        fts_inconsistencies,
+        full_text_is_damaged,
+    )
     from ..indexer.build_layout import InvalidVariantName, check_variant_names
     from ..indexer.builders import registry as builder_registry
-    from ..indexer.db import open_db, rebuild_files_fts, rebuild_fts, rebuild_macros_fts
+    from ..indexer.db import drop_fts_triggers, full_text_in_step, open_db, rebuild_full_text
     from ..indexer.runner import IndexStopped, run
 
     build_cfg = cfg.build
@@ -1272,6 +1279,16 @@ def _run_multi(
         print("error: no builds to index", file=sys.stderr)
         return 1
 
+    if db_path.exists():
+        conn = open_db(db_path)
+        try:
+            if full_text_in_step(conn) and full_text_is_damaged(conn):
+                # The first build sees it, and makes the index again.
+                drop_fts_triggers(conn)
+                conn.commit()
+        finally:
+            conn.close()
+
     touched_pairs: list[tuple[str, str]] = []
     failed_variants: set[str] = set()
     for variant_name, image, cc_path, board in cc_list:
@@ -1306,7 +1323,7 @@ def _run_multi(
                 board=board,
                 build_env=env,
                 build_dir_patterns=build_dir_patterns,
-                defer_fts=True,
+                defer_fts_check=True,
                 defer_cleanup=True,
                 **per_build,
             )
@@ -1327,20 +1344,18 @@ def _run_multi(
         touched_pairs.append((variant_name, image))
         print(f"Indexed variant={variant_name} image={image} config_hash={ch[:16]}…")
 
-    # Final: rebuild FTS once and run per-(variant, image) retention once.
+    # Final: check the full-text index once and run per-(variant, image)
+    # retention once.
     conn = open_db(db_path)
     fts_problems: list[str] = []
     try:
-        rebuild_fts(conn)
-        rebuild_files_fts(conn)
-        rebuild_macros_fts(conn)
-        # Each build skipped its own FTS check because the rebuild was
-        # deferred to here — see _step_verify_integrity.  This is the one
-        # place that can run it, and it has to: the FTS index backs
-        # search_code, search_content and the macro search, and an index that
-        # disagrees with its content table serves rows that are not there.
-        from ..indexer._postprocess import fts_inconsistencies
-
+        # Each build made its full-text index and left the check to here, see
+        # _step_verify_integrity: one index serves all builds.  The check
+        # has to run: an index that disagrees with its content table serves
+        # rows that are not there.  A build that failed after it stored rows
+        # left no index.
+        if not full_text_in_step(conn):
+            rebuild_full_text(conn)
         fts_problems = fts_inconsistencies(conn)
         deleted = cleanup_old_builds_multi(conn, project_id, db_path.parent, touched_pairs)
         if deleted:

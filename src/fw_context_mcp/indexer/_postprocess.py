@@ -78,9 +78,8 @@ from .db import (
     WriteLockTimeout,
     clear_embedding_stash,
     delete_build_data,
-    rebuild_files_fts,
-    rebuild_fts,
-    rebuild_macros_fts,
+    full_text_in_step,
+    rebuild_full_text,
     transaction,
     upsert_build_config,
     write_lock,
@@ -350,10 +349,13 @@ def _step_purge_missing_files(conn: sqlite3.Connection, ctx: dict) -> None:
 
 
 def _step_rebuild_fts(conn: sqlite3.Connection, ctx: dict) -> None:
-    """Rebuild FTS5 indexes for symbols, files, and macros."""
-    rebuild_fts(conn)
-    rebuild_files_fts(conn)
-    rebuild_macros_fts(conn)
+    """Make the full-text index again when rows went past it: this run stored units, or an earlier run stopped.
+
+    A run without a change keeps it: the triggers put its few writes there.
+    """
+    if full_text_in_step(conn):
+        return
+    rebuild_full_text(conn)
 
 
 def _step_orphan_cleanup(conn: sqlite3.Connection, ctx: dict) -> None:
@@ -942,12 +944,22 @@ _FTS_TABLES = ("symbols_fts", "files_fts", "macros_fts")
 
 
 def fts_inconsistencies(conn: sqlite3.Connection) -> list[str]:
-    """Public alias — the multi-build CLI owns its own FTS rebuild.
-
-    That path defers the per-build rebuild and does one at the end, so it also
-    has to run the check that was skipped inside each build.
-    """
+    """Public alias — a run over several builds does this check one time, after the last build."""
     return _fts_inconsistencies(conn)
+
+
+def full_text_is_damaged(conn: sqlite3.Connection) -> bool:
+    """Say if the full-text index of an earlier run is damaged, and log it.
+
+    The caller asks before the first write of the run and drops the triggers
+    then, thus the run makes the index again.  WHY before the first write: a
+    trigger that writes into a damaged table raises "database disk image is
+    malformed", and each run stopped there.
+    """
+    problems = _fts_inconsistencies(conn)
+    if problems:
+        log.warning("The full-text index is damaged, and this run makes it again: %s", "; ".join(problems))
+    return bool(problems)
 
 
 def _fts_inconsistencies(conn: sqlite3.Connection) -> list[str]:
@@ -1036,18 +1048,11 @@ def _step_verify_integrity(conn: sqlite3.Connection, ctx: dict) -> None:
             preview += f"; … (+{len(violations) - 5} more)"
         problems.append(f"{len(violations)} foreign key violation(s): {preview}")
 
-    # The FTS half only means something once the index has been rebuilt.
-    # A multi-build project defers that rebuild: the CLI passes
-    # defer_fts=True for every (variant, image) run and rebuilds once at the
-    # end, so checking here would compare the content tables against an index
-    # that nothing has updated yet.  Measured on the Zephyr project (two
-    # variants): every build failed verification and therefore never reached
-    # finalize_manifest, leaving both stamped "indexing" — hidden from
-    # readers.  The caller that owns the deferral runs this check after its
-    # rebuild instead.
-    if ctx.get("defer_fts"):
-        log.debug("FTS integrity check deferred with the FTS rebuild")
-    else:
+    # The check reads the full-text tables of all builds.  A run over several
+    # builds does it one time, after the last one (cli._index._run_multi).
+    # Damage from before the run is repaired by now (full_text_is_damaged),
+    # thus a problem here is a defect of this run.
+    if not ctx.get("defer_fts_check"):
         problems.extend(_fts_inconsistencies(conn))
 
     if problems:
@@ -1437,7 +1442,7 @@ def _run_postprocess(
     image: str = "",
     board: str = "",
     scope: list[str] | None = None,
-    defer_fts: bool = False,
+    defer_fts_check: bool = False,
     defer_cleanup: bool = False,
     header_hash_cache: dict[str, str] | None = None,
     reparsed_tus: Mapping[int, str] | None = None,
@@ -1502,7 +1507,7 @@ def _run_postprocess(
         "image": image,
         "board": board,
         "scope": scope,
-        "defer_fts": defer_fts,
+        "defer_fts_check": defer_fts_check,
         "defer_cleanup": defer_cleanup,
         # Header hashes already computed by the runner's staleness pre-pass —
         # reused by the mtime refresh so no project header is read twice.
@@ -1522,8 +1527,6 @@ def _run_postprocess(
     }
 
     defer_skip: set[str] = set()
-    if defer_fts:
-        defer_skip.add("fts5")
     if defer_cleanup:
         defer_skip.add("cleanup_old")
 

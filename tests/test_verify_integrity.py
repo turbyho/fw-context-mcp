@@ -27,8 +27,8 @@ _HASH = "hash-deadbeef"
 _PROBE_HASH = "probe-hash"
 
 
-def _ctx(config_hash: str = _HASH, *, defer_fts: bool = False) -> dict:
-    return {"config_hash": config_hash, "defer_fts": defer_fts}
+def _ctx(config_hash: str = _HASH, *, defer_fts_check: bool = False) -> dict:
+    return {"config_hash": config_hash, "defer_fts_check": defer_fts_check}
 
 
 def _data_tables(conn) -> list[str]:
@@ -121,63 +121,53 @@ class TestVerifyIntegrity:
             _step_verify_integrity(conn, _ctx())
         assert "foreign key violation" in str(exc.value)
 
-    def test_a_dangling_fts_entry_fails_the_run(self, populated_db):
-        """A deleted symbol that search can still find.
+    @staticmethod
+    def _leave_a_ghost(conn) -> None:
+        """Delete a symbol that the search can still find.
 
         The ad trigger is dropped so the delete leaves the FTS index behind —
         the state a cleanup path that bypasses the trigger would produce.
-        This case is also why the check passes ``rank = 1``: without it the
+        The trigger comes back, thus only the check can find the entry.  This
+        case is also why the check passes ``rank = 1``: without it the
         integrity-check command reports "ok" here.
         """
-        conn = populated_db
         fid = upsert_file(conn, _HASH, "src/a.c", "c")
         _insert_probe_row(conn, "symbols", {
             "config_hash": _HASH, "file_id": fid,
             "usr": "U_ghost", "name": "ghost_symbol",
         })
-        assert conn.execute(
-            "SELECT COUNT(*) FROM symbols_fts WHERE symbols_fts MATCH 'ghost_symbol'"
-        ).fetchone()[0] == 1, "setup failed — the symbol never reached the FTS index"
-
+        trigger = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'symbols_ad'").fetchone()[0]
         conn.execute("DROP TRIGGER symbols_ad")
         conn.execute("DELETE FROM symbols WHERE usr = 'U_ghost'")
-        assert conn.execute(
+        conn.execute(trigger)
+        conn.commit()
+        assert TestVerifyIntegrity._ghosts(conn) == 1, "setup failed — the entry was not left dangling"
+
+    @staticmethod
+    def _ghosts(conn) -> int:
+        return conn.execute(
             "SELECT COUNT(*) FROM symbols_fts WHERE symbols_fts MATCH 'ghost_symbol'"
-        ).fetchone()[0] == 1, "setup failed — the entry was not left dangling"
+        ).fetchone()[0]
+
+    def test_a_dangling_entry_fails_the_run(self, populated_db):
+        """The run repaired older damage at its start, thus a step of the run made this one."""
+        conn = populated_db
+        self._leave_a_ghost(conn)
 
         with pytest.raises(IndexIntegrityError) as exc:
             _step_verify_integrity(conn, _ctx())
         assert "symbols_fts" in str(exc.value)
 
-    def test_a_deferred_fts_rebuild_is_not_read_as_a_broken_index(
-        self, populated_db
-    ):
-        """A multi-build run rebuilds FTS once, after every build.
-
-        The CLI passes defer_fts=True per (variant, image) and rebuilds at the
-        end, so during each build the FTS index is legitimately behind its
-        content table.  Checking it there condemned every build of
-        the Zephyr project: verification failed, finalize_manifest never ran, and
-        both variants stayed stamped "indexing" — hidden from readers.  The
-        caller that owns the deferral runs the check after its rebuild.
-        """
+    def test_a_run_over_several_builds_leaves_the_check_to_its_end(self, populated_db):
+        """One full-text index serves all builds, and the CLI checks it after the last one."""
         conn = populated_db
-        fid = upsert_file(conn, _HASH, "src/a.c", "c")
-        _insert_probe_row(conn, "symbols", {
-            "config_hash": _HASH, "file_id": fid,
-            "usr": "U_ghost", "name": "ghost_symbol",
-        })
-        conn.execute("DROP TRIGGER symbols_ad")
-        conn.execute("DELETE FROM symbols WHERE usr = 'U_ghost'")
+        self._leave_a_ghost(conn)
 
-        # Same state as the test above, which fails without the deferral.
-        with pytest.raises(IndexIntegrityError):
-            _step_verify_integrity(conn, _ctx())
-
-        _step_verify_integrity(conn, _ctx(defer_fts=True))
+        _step_verify_integrity(conn, _ctx(defer_fts_check=True))
+        assert self._ghosts(conn) == 1
 
     def test_a_deferred_run_still_checks_foreign_keys(self, populated_db):
-        """Only the FTS half is deferred — the rest of the check still runs."""
+        """Only the FTS half is left out — the rest of the check still runs."""
         conn = populated_db
         conn.execute("PRAGMA foreign_keys = OFF")
         _insert_probe_row(conn, "symbols", {
@@ -187,7 +177,7 @@ class TestVerifyIntegrity:
         conn.execute("PRAGMA foreign_keys = ON")
 
         with pytest.raises(IndexIntegrityError) as exc:
-            _step_verify_integrity(conn, _ctx(defer_fts=True))
+            _step_verify_integrity(conn, _ctx(defer_fts_check=True))
         assert "foreign key" in str(exc.value)
 
     def test_the_error_is_not_swallowed_as_a_failed_step(self):

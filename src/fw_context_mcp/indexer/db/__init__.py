@@ -85,6 +85,7 @@ __all__ = [
     "find_macro_refs",
     "find_refs_with_candidates",
     "forget_unit",
+    "full_text_in_step",
     "get_active_config",
     "get_all_builds_for_project",
     "get_all_projects",
@@ -140,6 +141,7 @@ __all__ = [
     "purge_missing_files_batch",
     "rebuild_files_fts",
     "rebuild_fts",
+    "rebuild_full_text",
     "rebuild_macros_fts",
     "record_claims",
     "refs_for_symbol",
@@ -248,8 +250,11 @@ from ._files import (
     upsert_file,
 )
 from ._fts import (
+    drop_fts_triggers,
+    full_text_in_step,
     rebuild_files_fts,
     rebuild_fts,
+    rebuild_full_text,
     rebuild_macros_fts,
 )
 from ._inheritance import (
@@ -326,7 +331,6 @@ from ._schema import (
     CURRENT_ROW_FORMAT,
     CURRENT_SCHEMA_VERSION,
     _ensure_column,
-    drop_fts_triggers,
     missing_columns,
     row_format_effect,
     row_format_is_newer,

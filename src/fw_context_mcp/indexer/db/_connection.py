@@ -401,10 +401,10 @@ def open_db(path: Path, *, skip_integrity_check: bool = False, check_same_thread
        empty ``file_path`` (migration for old indexes).
     4. Backfills ``symbols.name_tokens`` via Python ``split_tokens()``
        (SQLite cannot call Python functions).
-    5. Rebuilds ``symbols_fts`` FTS5 virtual table when it lacks the
-       ``name_tokens`` column (older schema).
-    6. Backfills ``symbols.summary/inputs/outputs`` from ``llm_analysis``
-       table, then rebuilds FTS5 again when it lacks those columns.
+    5. Backfills ``symbols.summary/inputs/outputs`` from the
+       ``llm_analysis`` table.
+    6. Makes the three FTS5 tables and their triggers again
+       (``rebuild_full_text``).
     7. Initialises the ``vec_symbols`` vec0 table (best-effort).
     8. Unconditionally ensures ``files_fts`` FTS5 table exists (self-healing
        when a migration was interrupted — see ``_CRITICAL_TABLES`` for the

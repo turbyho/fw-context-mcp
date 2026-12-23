@@ -4314,6 +4314,9 @@ For manual recovery, use `reindex_file` or `fw-context index`.
    jump or fall into another routine (ref_kind "call", origin "asm")
 
 7. Post-process the build (indexer/_postprocess.py):
+   Make the full-text index again, when the run stored units or an earlier
+   run stopped. A build of several builds is thus searchable when it ends,
+   and a run without a change keeps the index
    Store the value of each macro: clang -dM -E of each unit, and for each
    #define the definitions at the end of the units that read its file,
    when the run parsed a unit, when a file left the index, or when an
