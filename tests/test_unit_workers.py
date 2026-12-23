@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -284,21 +285,26 @@ def test_a_process_tells_that_its_prediction_failed(project: Project, monkeypatc
     monkeypatch.setattr(_claims, "read_unit", fail)
     unit = next(iter(parse(project.root / "compile_commands.json")))
     here, there = multiprocessing.Pipe()
+    settings = _unit_workers._Settings(project.root, None, True, logging.WARNING)
+    ends: list[type[BaseException]] = []
+
+    def answer() -> None:
+        try:
+            _unit_workers._answer(there, settings, queue.SimpleQueue())
+        except EOFError as exc:
+            ends.append(type(exc))
+
+    # A thread, as the two ends are two processes in a run: on Windows, a
+    # message that is larger than the buffer of the pipe waits for its reader.
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
     here.send(("decisions", None))
     here.send(("unit", 7, unit, None))
-    settings = _unit_workers._Settings(project.root, None, True, logging.WARNING)
-    answers = []
-    answer = there.send
-
-    def stop_after_the_answer(message):
-        answer(message)
-        answers.append(here.recv())
-        here.close()
-
-    monkeypatch.setattr(there, "send", stop_after_the_answer)
-    with pytest.raises(EOFError):
-        _unit_workers._answer(there, settings, queue.SimpleQueue())
-    ((kind, index, prepared, _seconds, _records),) = answers
+    assert here.poll(60), "no answer"
+    kind, index, prepared, _seconds, _records = here.recv()
+    here.close()
+    thread.join(60)
+    assert ends == [EOFError], "the end of the pipe did not end the process"
     assert (kind, index, prepared) == ("no prediction", 7, None)
 
 

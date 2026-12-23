@@ -1958,8 +1958,11 @@ def _init_list_is_positional(cursor: cx.Cursor) -> bool:
     """
     try:
         for element in cursor.get_children():
-            tokens = list(element.get_tokens())
-            if tokens and tokens[0].spelling in ("[", ".") and not _starts_with_lambda(element):
+            # Only the first token: an element of a list that a macro writes has
+            # the extent of the whole macro.  A list of all its tokens for each
+            # element took 47 s for one source with certificates in macros.
+            first = next(iter(element.get_tokens()), None)
+            if first is not None and first.spelling in ("[", ".") and not _starts_with_lambda(element):
                 return False
     except (ValueError, TypeError, RuntimeError, AttributeError):
         return False
