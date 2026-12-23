@@ -50,6 +50,14 @@ log = logging.getLogger(__name__)
 # ``arg_sets`` table and has each entry reference them.
 MANIFEST_FORMAT = "fw-context-manifest/2"
 
+#: The key of an entry whose last parse stopped at a fatal error, for example
+#: at a header that is not there.  clang reads no include after it, thus the
+#: header list of the entry can be too short.  The entry holds it, not only the
+#: ``files`` row: a build can list one file more than once with other flags,
+#: and the row has the result of the listing that was parsed last.
+PARSE_FATAL = "parse_fatal"
+
+
 def resolve_headers(entry: dict, header_table: dict[str, dict] | None) -> list[dict]:
     """Resolve one entry's header paths into ``{path, hash, generated}`` dicts.
 
@@ -1396,6 +1404,7 @@ def update_entry(
     *,
     flags_hash: str,
     arguments: list[str],
+    parse_fatal: bool = False,
 ) -> None:
     """Update a single translation unit's entry in the manifest in-place.
 
@@ -1405,7 +1414,8 @@ def update_entry(
     the two fields must describe the same flags), and the entry's header
     path list, and removes ``needs_reparse``: the parse is the reparse that
     the mark asked for, and check_tu_staleness reads a marked entry as stale
-    whatever its hashes say.  *header_records* carries the ``{hash,
+    whatever its hashes say.  *parse_fatal* says that the parse stopped at a
+    fatal error (:data:`PARSE_FATAL`).  *header_records* carries the ``{hash,
     generated}`` records for those paths and is merged into the manifest's
     shared ``headers`` map; a re-parse that discovered a header no other TU
     has seen must contribute its record, or the path would resolve with an
@@ -1423,6 +1433,9 @@ def update_entry(
     entries[entry_index]["flags_hash"] = flags_hash
     entries[entry_index]["arg_set"] = _intern_arguments(arguments, manifest.setdefault("arg_sets", []))
     entries[entry_index].pop("needs_reparse", None)
+    entries[entry_index].pop(PARSE_FATAL, None)
+    if parse_fatal:
+        entries[entry_index][PARSE_FATAL] = True
     if header_records:
         merge_header_records(manifest, header_records)
 

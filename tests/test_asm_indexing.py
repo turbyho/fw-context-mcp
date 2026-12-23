@@ -1178,7 +1178,7 @@ class TestAssemblySurvivesPostProcessing:
         # A manifest that covers the C units only — exactly what a real one
         # holds, because libclang never saw the assembly.
         #
-        # The entries MUST carry a non-empty header list.  _build_coverage_set
+        # The entries MUST carry a non-empty header list.  _coverage_of_build
         # returns None otherwise and the purge stops before it deletes
         # anything — a test built on an empty list passes without ever
         # reaching the line it means to check.

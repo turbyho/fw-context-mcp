@@ -2937,6 +2937,7 @@ def _update_manifest_after_reindex(
         from ...indexer._parsed_text import file_of_parse, parsed_hash
         from ...indexer.config_hash import compute_flags_hash
         from ...indexer.manifest import (
+            PARSE_FATAL,
             _intern_arguments,
             _is_generated_header,
             fold_headers,
@@ -3010,6 +3011,7 @@ def _update_manifest_after_reindex(
                     update_entry(
                         manifest_data, slot, source_hash, headers, header_records,
                         flags_hash=flags_hash, arguments=unit.clang_args,
+                        parse_fatal=parsed.parse_fatal,
                     )
                     refreshed.add(slot)
                 else:
@@ -3027,6 +3029,7 @@ def _update_manifest_after_reindex(
                         "source_hash": source_hash,
                         "headers": headers,
                         "flags_hash": flags_hash,
+                        **({PARSE_FATAL: True} if parsed.parse_fatal else {}),
                     })
                     refreshed.add(len(manifest_data["entries"]) - 1)
                 entry_index = slot if slot is not None else len(manifest_data["entries"]) - 1

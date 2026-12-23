@@ -404,6 +404,7 @@ def _checkpoint_manifest(
     config_hash: str,
     scope: list[str] | None,
     reparsed_tus: dict[int, str],
+    fatal_listings: set[int],
     transient_defines: Collection[str],
     reached: int,
     flags_hashes: list[str],
@@ -442,6 +443,7 @@ def _checkpoint_manifest(
             config_hash=config_hash,
             scope=scope,
             reparsed_tus=reparsed_tus,
+            fatal_listings=fatal_listings,
             transient_defines=transient_defines,
             checkpoint_reached=reached,
             flags_hashes=flags_hashes,
@@ -717,6 +719,7 @@ def _store_units_again(
     decisions: list[UnitDecision],
     tu_headers: dict[int, list[dict]],
     reparsed_tus: dict[int, str],
+    fatal_listings: set[int],
     project_root: Path,
     db_path: Path,
     index_refs: bool,
@@ -762,6 +765,11 @@ def _store_units_again(
         if headers is not None:
             tu_headers[index] = headers
             reparsed_tus[index] = decision.hashes[0]
+            # This parse replaces the one of the loop, also its result.
+            if parsed is not None and parsed.parse_fatal:
+                fatal_listings.add(index)
+            else:
+                fatal_listings.discard(index)
     return stored, failed
 
 
@@ -774,6 +782,7 @@ def _settle_shadowed_symbols(
     failed: set[str],
     tu_headers: dict[int, list[dict]],
     reparsed_tus: dict[int, str],
+    fatal_listings: set[int],
     project_root: Path,
     db_path: Path,
     index_refs: bool,
@@ -820,7 +829,8 @@ def _settle_shadowed_symbols(
     stored, failed_now = _store_units_again(
         indexes, load_type_decisions(conn, config_hash),
         conn=conn, config_hash=config_hash, units=units, decisions=decisions, tu_headers=tu_headers,
-        reparsed_tus=reparsed_tus, project_root=project_root, db_path=db_path, index_refs=index_refs,
+        reparsed_tus=reparsed_tus, fatal_listings=fatal_listings,
+        project_root=project_root, db_path=db_path, index_refs=index_refs,
         vendor_patterns=vendor_patterns, project_patterns=project_patterns, build_dir_patterns=build_dir_patterns,
     )
     settle_stale_files(conn, config_hash)
@@ -841,6 +851,7 @@ def _settle_odr_merge(
     unit_headers: dict[str, set[str]],
     tu_headers: dict[int, list[dict]],
     reparsed_tus: dict[int, str],
+    fatal_listings: set[int],
     manifest_lookup: dict[str, list[dict]] | None,
     project_root: Path,
     db_path: Path,
@@ -935,7 +946,8 @@ def _settle_odr_merge(
     stored_paths, failed_now = _store_units_again(
         [index for index in affected if path_of(index) not in failed], new,
         conn=conn, config_hash=config_hash, units=units, decisions=decisions, tu_headers=tu_headers,
-        reparsed_tus=reparsed_tus, project_root=project_root, db_path=db_path, index_refs=index_refs,
+        reparsed_tus=reparsed_tus, fatal_listings=fatal_listings,
+        project_root=project_root, db_path=db_path, index_refs=index_refs,
         vendor_patterns=vendor_patterns, project_patterns=project_patterns, build_dir_patterns=build_dir_patterns,
     )
     failed_paths = ({path_of(index) for index in affected} & failed) | failed_now
@@ -1574,6 +1586,9 @@ def run(
     # the evidence that the index is behind — and it takes this source
     # hash, not one read at the end of the run.
     reparsed_tus: dict[int, str] = {}
+    # The positions of the re-parsed listings whose parse stopped at a fatal
+    # error: their header lists can be too short (manifest.PARSE_FATAL).
+    fatal_listings: set[int] = set()
     # The normalized path of each unit whose parse or store failed in this
     # run: it keeps its old rows, thus a unit of odr_pending stays pending.
     failed_tus: set[str] = set()
@@ -1837,6 +1852,8 @@ def run(
                 # Only a re-parsed TU may refresh its manifest entry — its
                 # symbols now match the headers it just read.
                 reparsed_tus[i] = hashes[0]
+                if parsed_data is not None and parsed_data.parse_fatal:
+                    fatal_listings.add(i)
                 # An empty list too: a TU with no recorded header still gets
                 # its entry, with its source hash.  Without one, the entry of
                 # the preliminary manifest stayed, with an empty source hash,
@@ -1891,7 +1908,7 @@ def run(
                 db_dir=db_path.parent, compile_commands=compile_commands, updated=updated,
                 tu_headers=tu_headers, build_dir_patterns=build_dir_patterns,
                 vendor_patterns=vendor_patterns, config_hash=config_hash, scope=scope,
-                reparsed_tus=reparsed_tus, transient_defines=transient_defines,
+                reparsed_tus=reparsed_tus, fatal_listings=fatal_listings, transient_defines=transient_defines,
                 reached=processed, flags_hashes=flags_hashes,
             )
             last_checkpoint = time.monotonic()
@@ -1921,7 +1938,7 @@ def run(
     updated += _settle_odr_merge(
         conn=conn, config_hash=config_hash, units=units, decisions=decisions,
         previous=odr_decisions, pending=odr_pending, failed=failed_tus,
-        unit_headers=c_unit_headers, tu_headers=tu_headers, reparsed_tus=reparsed_tus,
+        unit_headers=c_unit_headers, tu_headers=tu_headers, reparsed_tus=reparsed_tus, fatal_listings=fatal_listings,
         manifest_lookup=manifest_lookup, project_root=project_root,
         db_path=db_path, index_refs=index_refs, vendor_patterns=vendor_patterns,
         project_patterns=project_patterns_list, build_dir_patterns=build_dir_patterns,
@@ -1929,7 +1946,8 @@ def run(
     # After the merge of the types, which changes the USRs of the symbols.
     updated += _settle_shadowed_symbols(
         conn=conn, config_hash=config_hash, units=units, decisions=decisions, failed=failed_tus,
-        tu_headers=tu_headers, reparsed_tus=reparsed_tus, project_root=project_root, db_path=db_path,
+        tu_headers=tu_headers, reparsed_tus=reparsed_tus, fatal_listings=fatal_listings,
+        project_root=project_root, db_path=db_path,
         index_refs=index_refs, vendor_patterns=vendor_patterns, project_patterns=project_patterns_list,
         build_dir_patterns=build_dir_patterns,
     )
@@ -2002,6 +2020,7 @@ def run(
         uncovered_paths |= linker.paths
     outcome = _run_postprocess(
         asm_paths=uncovered_paths,
+        asm_failed=asm.failed if asm is not None else 0,
         conn=conn,
         config_hash=config_hash,
         project_root=project_root,
@@ -2035,6 +2054,7 @@ def run(
         defer_cleanup=defer_cleanup,
         header_hash_cache=header_hash_cache,
         reparsed_tus=reparsed_tus,
+        fatal_listings=fatal_listings,
         transient_defines=transient_defines,
         pending_run=pending_run,
         flags_hashes=flags_hashes,

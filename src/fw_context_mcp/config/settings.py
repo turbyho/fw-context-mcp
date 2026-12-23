@@ -704,7 +704,9 @@ class IndexConfig:
     purge_max_missing_percent: int = 20
     """Abort the automatic ghost-file purge when more than this percent of
     indexed files are missing from disk — guards against an offline network
-    mount or a misconfigured project root deleting the whole vendor index."""
+    mount or a misconfigured project root deleting the whole vendor index.
+    The purge of the files that left the build uses it only when the run does
+    not know each file of the build (``_postprocess._coverage_of_build``)."""
 
 
 @dataclass

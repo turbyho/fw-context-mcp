@@ -5088,7 +5088,7 @@ class TestReindexRefreshesEachListing:
         # The parse read the header, and it changed.  No TU: the entry gets
         # no source hash, which is not "OLD" either.
         maintenance._update_manifest_after_reindex(
-            [(unit, SimpleNamespace(tu=None)) for unit in units],
+            [(unit, SimpleNamespace(tu=None, parse_fatal=False)) for unit in units],
             [[{"path": "src/h.h", "hash": "NEW", "generated": False}] for _ in units],
             tmp_path, tmp_path / "index", "deadbeef",
             transient_defines=DEFAULT_TRANSIENT_DEFINES,
@@ -5239,7 +5239,7 @@ class TestReindexKeepsTheGeneratedFlag:
         monkeypatch.setattr(manifest_mod, "save", fake_save)
 
         maintenance._update_manifest_after_reindex(
-            [(self._unit(tmp_path, "src/main.c"), SimpleNamespace(tu=None))],
+            [(self._unit(tmp_path, "src/main.c"), SimpleNamespace(tu=None, parse_fatal=False))],
             [[{"path": "build/zephyr/include/generated/autoconf.h", "hash": "NEW", "generated": False}]],
             tmp_path,
             tmp_path / "index",

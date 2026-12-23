@@ -59,6 +59,7 @@ import logging
 import os
 import sqlite3
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
@@ -85,7 +86,7 @@ from .db import (
     write_lock,
 )
 from .db._chunking import chunked
-from .manifest import _is_generated_header
+from .manifest import PARSE_FATAL, _is_generated_header
 from .manifest import save as save_manifest
 
 log = logging.getLogger(__name__)
@@ -426,6 +427,7 @@ def _step_update_manifest(conn: sqlite3.Connection, ctx: dict) -> None:
          config_hash=config_hash,
          scope=ctx.get("scope"),
          reparsed_tus=ctx.get("reparsed_tus"),
+         fatal_listings=ctx.get("fatal_listings", ()),
          transient_defines=ctx["transient_defines"],
          flags_hashes=ctx.get("flags_hashes"),
      )
@@ -461,48 +463,89 @@ def _step_update_manifest(conn: sqlite3.Connection, ctx: dict) -> None:
         )
 
 
-def _build_coverage_set(units: list, manifest: dict | None, project_root: Path) -> set[str] | None:
-    """Return the file paths that belong to this build, or None if unknown.
+@dataclass(frozen=True)
+class _Coverage:
+    """The files that this build reads.
 
-    A file belongs to the build when it is a translation unit of the current
-    ``compile_commands.json``, or a header that one of those TUs includes.
-
-    The TU half comes from *units*, never from the manifest: when no TU was
-    re-parsed the manifest is not rewritten, so a TU dropped from the build
-    would still be listed there.  The header half can only come from the
-    manifest — it is the sole record of what each TU includes — and entries
-    are filtered to the current TUs so a dropped TU takes its headers with it
-    (unless another TU includes them too).
-
-    Returns ``None`` when the manifest cannot answer the header question: no
-    manifest, no entries, or entries carrying no header lists (a preliminary
-    manifest).  Purging on that basis would delete every header in the index.
+    *complete* is True when the list names each file that the units of the
+    build read.  A file that is not in a complete list left the build.
     """
-    if not manifest:
-        return None
-    entries = manifest.get("entries") or []
+
+    files: set[str]
+    complete: bool
+
+
+def _coverage_of_build(conn: sqlite3.Connection, ctx: dict) -> _Coverage | None:
+    """Return the files that belong to this build, or None if unknown.
+
+    A file belongs to the build when it is a unit of the current
+    ``compile_commands.json``, or a header that one of those units includes,
+    or a file that the assembly pass or the linker script pass read.
+
+    The units come from *units*, never from the manifest: when no unit was
+    re-parsed the manifest is not rewritten, so a unit dropped from the build
+    would still be listed there.  The headers can only come from the
+    manifest, the sole record of what each unit includes.  Only the entries
+    of the current units count, so a dropped unit takes its headers with it
+    (unless another unit includes them too).
+
+    The list is complete when these are true:
+
+    * Each listing of a unit has an entry with a source hash and without
+      ``needs_reparse``.  A preliminary entry has no hash and no headers.
+      The mark says that the entry and the rows of the unit can differ, or
+      that libclang did not load the unit.
+    * The last parse of no listing stopped at a fatal error.  Such a parse
+      reads no include after a header that it does not find, thus its header
+      list is too short, for example when the SDK is on a disk that is
+      offline.  A unit that asks for a header with ``__has_include`` gives no
+      error: without the header it is a complete unit of an other text.
+    * The preprocessor read each assembly unit: a unit that failed gives no
+      paths.
+
+    None: the list is not complete, and no entry names a header.  To delete
+    rows on that basis would remove every header of the index.
+    """
+    entries = (ctx.get("effective_manifest") or {}).get("entries") or []
     if not entries:
         return None
 
-    tu_paths: set[str] = set()
-    for unit in units:
-        tu_paths.add(index_key(unit.file, project_root))
-
-    covered = set(tu_paths)
-    saw_headers = False
+    # A count, not a set: compile_commands.json can list one file more than
+    # once with other flags, and each listing reads its own headers.
+    listings = Counter(index_key(unit.file, ctx["project_root"]) for unit in ctx["units"])
+    described: Counter[str] = Counter()
+    headers_of_build: set[str] = set()
     for entry in entries:
-        if entry.get("file") not in tu_paths:
+        path = entry.get("file")
+        if path not in listings:
             continue
-        # Built from the per-TU lists, never from the manifest's shared
-        # headers map: an orphan left in the map by a re-parse that stopped
-        # including a header would keep that file inside coverage and the
-        # purge would never remove its rows.
-        headers = entry.get("headers") or []
-        if headers:
-            saw_headers = True
-        covered.update(headers)
+        # Built from the lists of the units, never from the shared headers
+        # map of the manifest: an orphan left in the map by a re-parse that
+        # stopped including a header would keep that file in the build, and
+        # its rows would stay.
+        headers_of_build.update(entry.get("headers") or ())
+        if entry.get("source_hash") and not entry.get("needs_reparse") and not entry.get(PARSE_FATAL):
+            described[path] += 1
 
-    return covered if saw_headers else None
+    # An entry of an older version does not say that its parse was fatal; the
+    # row of the unit does.
+    fatal = {
+        row["path"] for row in conn.execute(
+            "SELECT path FROM files WHERE config_hash = ? AND parse_fatal = 1", (ctx["config_hash"],),
+        )
+    }
+    complete = (
+        not listings - described
+        and fatal.isdisjoint(listings)
+        and not ctx.get("asm_failed", 0)
+    )
+    if not complete and not headers_of_build:
+        return None
+    # The files of the assembly units and the linker scripts are part of the
+    # build and of neither source above: libclang never parsed them.  They
+    # were written and then deleted again in the same run until this union
+    # existed.
+    return _Coverage(listings.keys() | headers_of_build | set(ctx.get("asm_paths") or ()), complete)
 
 
 def _step_purge_files_outside_build(conn: sqlite3.Connection, ctx: dict) -> None:
@@ -515,22 +558,22 @@ def _step_purge_files_outside_build(conn: sqlite3.Connection, ctx: dict) -> None
     rows with no symbols, no macros and empty content.  Without this step a
     removed TU keeps its symbols, macros, refs and file content forever.
 
-    The same guard as ``purge_missing`` applies: refuse to act when the set
-    looks implausibly large, which would mean the coverage data is wrong
-    rather than the index being stale.
+    When the list of the files is complete (:func:`_coverage_of_build`),
+    each file outside it goes, also when a large library left the build.
+    WHY no limit there: a limit kept the text of such a library in the
+    index in every run, and ``search_content`` gave code that the build
+    does not compile.
+
+    When the list is not complete, a file outside it can still belong to
+    the build.  Then the guard of ``purge_missing`` applies: the step
+    deletes nothing when more than ``purge_max_missing_percent`` of the
+    files are outside the list.
     """
     config_hash = ctx["config_hash"]
-    covered = _build_coverage_set(
-        ctx["units"], ctx.get("effective_manifest"), ctx["project_root"]
-    )
-    if covered is None:
-        log.debug("coverage purge skipped: manifest carries no header lists")
+    coverage = _coverage_of_build(conn, ctx)
+    if coverage is None:
+        log.debug("coverage purge skipped: the manifest does not name the headers of the build")
         return
-    # Assembly units are part of the build and of neither source above:
-    # libclang never parsed them, so they are absent from *units*, and the
-    # manifest lists only what libclang saw.  They were written and then
-    # deleted again in the same run until this line existed.
-    covered |= set(ctx.get("asm_paths") or ())
 
     # Vendor and SDK files are candidates too, not just project sources: a
     # framework upgrade replaces headers, and the ones it dropped must go with
@@ -542,16 +585,17 @@ def _step_purge_files_outside_build(conn: sqlite3.Connection, ctx: dict) -> None
         "SELECT id, path FROM files WHERE config_hash = ? AND path != ''",
         (config_hash,),
     ).fetchall()
-    stale = [(r["id"], r["path"]) for r in rows if r["path"] not in covered]
+    stale = [(r["id"], r["path"]) for r in rows if r["path"] not in coverage.files]
     if not stale:
         return
 
     threshold_pct = ctx.get("purge_max_missing_percent", 20)
-    stale_pct = (len(stale) / len(rows)) * 100 if rows else 0
-    if stale_pct > threshold_pct:
+    stale_pct = (len(stale) / len(rows)) * 100
+    if not coverage.complete and stale_pct > threshold_pct:
         log.warning(
             "Coverage purge aborted: %d/%d files (%.1f%%) are outside the build "
-            "(threshold %d%%). The manifest's header lists are probably incomplete.",
+            "(threshold %d%%), and the list of the files of the build is not complete: "
+            "a unit did not parse, or its parse stopped at a fatal error.",
             len(stale), len(rows), stale_pct, threshold_pct,
         )
         return
@@ -1428,6 +1472,7 @@ def _run_postprocess(
     *,
     git_head: str | None = None,
     asm_paths: set[str] | None = None,
+    asm_failed: int = 0,
     index_refs: bool,
     index_embeddings: bool,
     analyze_symbols: bool,
@@ -1446,6 +1491,7 @@ def _run_postprocess(
     defer_cleanup: bool = False,
     header_hash_cache: dict[str, str] | None = None,
     reparsed_tus: Mapping[int, str] | None = None,
+    fatal_listings: Collection[int] = (),
     transient_defines: Collection[str],
     pending_run: bool = False,
     flags_hashes: list[str] | None = None,
@@ -1482,6 +1528,8 @@ def _run_postprocess(
         "db_dir": db_dir,
         "units": units,
         "asm_paths": asm_paths or set(),
+        # The count of the assembly units that gave no paths in this run.
+        "asm_failed": asm_failed,
         "tu_headers": tu_headers,
         "manifest": manifest,
         "compile_commands": compile_commands,
@@ -1514,6 +1562,8 @@ def _run_postprocess(
         "header_hash_cache": header_hash_cache,
         # TUs re-parsed in this run — only they may refresh their manifest entry.
         "reparsed_tus": reparsed_tus,
+        # The re-parsed listings whose parse stopped at a fatal error.
+        "fatal_listings": fatal_listings,
         # An earlier run of this build stopped after it stored rows.
         "pending_run": pending_run,
         # The flags hash of each unit, as the decision of the run computed it.
