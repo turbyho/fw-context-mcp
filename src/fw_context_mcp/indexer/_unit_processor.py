@@ -5,8 +5,9 @@ Position in the pipeline
 1. The **runner** (:mod:`runner`) gives all translation units (TUs) to
    :func:`decide_units` before the loop: hashes only, no database writes.
    It says for each TU if it is unchanged.
-2. The runner then iterates the TUs, one at a time.  A changed TU goes
-   to :func:`_parse_unit` (libclang, no lock), and an unchanged one to
+2. The runner then iterates the TUs in the order of the run.  A process
+   prepared a changed TU (:mod:`_unit_workers`), or :func:`_parse_unit`
+   does it (libclang, no lock).  An unchanged TU goes to
    :func:`_handle_unchanged`.
 3. :func:`_handle_unchanged` and :func:`_process_unit` serialise via
    ``write_lock`` and persist the results.
@@ -30,16 +31,16 @@ Design principles
   does not arise.
 * **Parse outside the lock, serialise writes** — libclang parsing takes
   seconds per TU and runs without any lock.  Only database writes take
-  the lock, thus a manual operation can interleave between two TUs.
-* **Thread-safe connection management** — callers can supply a
-  persistent per-worker connection (avoiding per-TU open/close
-  overhead) or let this module manage its own.
+  the lock, thus another writer waits for one store at most.
+* **One connection for the run** — the runner gives its connection to each
+  call, thus no TU opens a connection of its own.  The processes that
+  prepare the units have no connection: they never touch the database.
 
 Key decisions
 -------------
 * Shared headers (included by multiple TUs) are claimed by exactly one
-  TU per run via ``skip_files`` — the first TU to walk a header owns
-  its rows, and later TUs skip its subtree entirely.
+  TU per run via ``skip_files`` — the first TU that compiles a line of a
+  header owns its rows, and later TUs skip the header.
 * The overrides of the methods of a unit come from the compiler
   (``_overrides.py``) and go with the symbols of their file.
 """
@@ -361,14 +362,13 @@ def _process_unit(
     build_dir_patterns=None,
     listing: UnitKey | None = None,
 ):
-    """Store one translation unit that :func:`_parse_unit` parsed.
+    """Store one translation unit that :func:`_parse_unit` or a process of the run prepared.
 
-    Opens its own DB connection when *conn* is ``None``, otherwise reuses
-    the caller-supplied connection (persistent per-worker connection).
+    Uses the connection of the caller, and opens its own when *conn* is
+    ``None``.
 
-    Serializes DB writes via *lock* when supplied (``threading.Lock`` for
-    intra-process synchronization).  When *lock* is ``None``, the caller
-    is responsible for serialisation (sequential path with fcntl wrap).
+    The caller holds ``write_lock``, which keeps the other writers of the
+    index out.  *lock* is an additional lock around the write.
 
     The caller decided and parsed (*prepared*), thus the lock is only
     held for the DB write.  *parse_timing* provides the ``(t_start,
@@ -390,13 +390,12 @@ def _process_unit(
             when *conn* is ``None``.
         existing_files: ``{path: FileHashRecord}`` of the build, for the
             ``file_id`` of each row that the store replaces.
-        lock: Optional ``threading.Lock`` used as a context manager to
-            serialise DB writes between workers (intra-process).
-        conn: Optional persistent SQLite connection — when provided, the
-            caller manages its lifecycle (open once per worker thread,
-            close after all TUs).  When ``None``, a connection is opened
-            and closed for this call.
-        prepared: The result of :func:`_parse_unit` for this unit.
+        lock: Optional context manager around the DB write.  The runner
+            gives none, because it holds ``write_lock``.
+        conn: Optional SQLite connection — when provided, the caller
+            manages its lifecycle (the runner has one for all TUs).  When
+            ``None``, a connection is opened and closed for this call.
+        prepared: The prepared data of this unit.
         parse_timing: ``(t_start, t_end)`` tuple from the caller's
             ``time.monotonic()`` measurements around the parse step.
         hashes: ``(source_hash, flags_hash)`` of the listing, for its
@@ -415,10 +414,7 @@ def _process_unit(
     t_parse_start, t_parse_end = parse_timing
 
     # Resolve connection: caller-supplied or own.
-    # Persistent per-worker connections avoid open()+close() per TU
-    # (~0.5 ms each).  When the caller manages the lifecycle (open
-    # once per thread, close after all TUs), total indexing time
-    # drops by 5-10 % on large projects with many small TUs.
+    # The connection of the caller avoids an open() and a close() for each TU.
     if conn is not None:
         own_conn = False  # caller-supplied, don't close
     else:
@@ -427,8 +423,7 @@ def _process_unit(
 
     t_lock_start = time.monotonic()
     try:
-        # threading.Lock (intra-process) or nullcontext (sequential path
-        # where the caller holds fcntl write_lock across all TUs)
+        # Without *lock*, the write_lock that the caller holds is sufficient.
         lock_ctx: AbstractContextManager = lock if lock is not None else nullcontext()
         with lock_ctx:
             t_write_start = time.monotonic()

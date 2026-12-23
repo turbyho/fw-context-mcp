@@ -2,8 +2,9 @@
 
 WHY a separate runner: the indexing pipeline has four distinct phases
 (preparation, parsing, post-processing, optional analysis) that are
-orchestrated in sequence.  Keeping them in one module allows the
-write-lock and heartbeat mechanisms to span the entire run.
+orchestrated in sequence.  Keeping them in one module keeps their order in
+one place, and the heartbeat spans the entire run.  The write lock does not:
+each store takes it for one unit.
 
 Uses ``indexer/ops.py`` for the shared "parse TU → store symbols" loop so
 that runner, reindex_file, and auto-reindex all use the same code path.
@@ -1868,8 +1869,9 @@ def run(
             odr_decisions,
         )
 
-    # Single sequential loop with per-TU write lock for responsiveness.
-    # The lock is acquired and released for each translation unit, thus
+    # One loop over the units, in the order of the run, also when processes
+    # prepare them: the order decides which unit owns a header.
+    # The write lock is acquired and released for each translation unit, thus
     # each store is short.  The manual operations of the project
     # (reindex_file, reset_index, analyze) hold the index lock, thus they
     # do not interleave with the run: they take a background run over or
@@ -1889,11 +1891,8 @@ def run(
             conn, config_hash, db_path.parent, project_root, left_reads,
         )
 
-        # ── Phase 1: libclang parse of a changed unit (no lock) ──
-        # WHY outside lock: libclang parsing can take seconds to minutes per
-        # TU on large codebases (mbed-os, Zephyr).  Holding the write lock
-        # during parsing starves other indexers (bg reindex, concurrent
-        # ``fw-context index --force``) and causes WriteLockTimeout errors.
+        # ── Phase 1: get the prepared data of a changed unit (no lock) ──
+        # A process prepared it, or this process parses the unit now.
         decision = decisions[i]
         hashes = decision.hashes
         if decision.unchanged:

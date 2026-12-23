@@ -86,9 +86,9 @@ _index_lock = threading.Lock()
 def _get_index() -> cx.Index:
     """Return the libclang Index singleton.
 
-    ``cx.Index.create()`` is lightweight and Index objects internally
-    serialize concurrent ``parse()`` calls, so a single shared instance
-    is sufficient.
+    One instance serves all parses of a process, and each process that
+    prepares units makes its own.  The lock guards only the creation: two
+    threads of the MCP server can come here at the same time.
 
     At each call, ``Config.resource_dir`` gets the directory of the compiler
     headers that ``_clang_resource`` finds.  libclang-ng adds it as

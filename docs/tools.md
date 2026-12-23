@@ -4279,8 +4279,8 @@ For manual recovery, use `reindex_file` or `fw-context index`.
    files.content and symbols.source; line numbers do not move;
    comments and preprocessor directives stay
    The main process takes the write lock for the store of one translation
-   unit, thus each store is short. The other writers of the project hold the index lock too, thus
-   they never interleave with the run. `reindex_file`, `reset_index`,
+   unit, thus each store is short. The other writers of the project hold
+   the index lock too, thus they never interleave with the run. `reindex_file`, `reset_index`,
    `fw-context db delete` and `fw-context db cleanup` stop a background
    run, and refuse to start while a manual run holds the index.
    `fw-context analyze` stops no run: it waits for its end.

@@ -1,8 +1,8 @@
 """Post-processing pipelines that run AFTER libclang parsing is complete.
 
 The indexer loop first extracts symbols from each translation unit via
-libclang.  That phase is TU-parallel and focused on raw symbol + reference
-extraction.  This module handles everything that must run *sequentially*
+libclang.  That phase works on one unit at a time, and processes can share it.
+This module handles everything that must run in one process, in order,
 after the full symbol table is available:
 
 **Why post-processing is separate from parsing**
