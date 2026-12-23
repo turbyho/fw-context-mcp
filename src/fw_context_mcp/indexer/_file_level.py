@@ -20,12 +20,14 @@ same rows in the same order as a walk from the root.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Generator
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 
 from ..path_key import canonical_path
 from ._libclang import cindex as cx
+from .skipped_ranges import collect_skipped_lines
 
 
 class FileLevelCursors:
@@ -48,8 +50,8 @@ class FileLevelCursors:
     """
 
     def __init__(self, tu: cx.TranslationUnit, directory: Path, skip_files: frozenset[str] | None = None) -> None:
+        self.tu = tu
         self.root: cx.Cursor = tu.cursor
-        self.skip_files = skip_files or None
 
         @cache
         def resolve(name: str) -> Path:
@@ -57,9 +59,24 @@ class FileLevelCursors:
 
         self.resolve = resolve
         self.all: list[cx.Cursor] = list(self.root.get_children())
+        self._leave_out(skip_files)
+
+    def _leave_out(self, skip_files: frozenset[str] | None) -> None:
+        self.skip_files = skip_files or None
         self.own: list[cx.Cursor] = (
             [cursor for cursor in self.all if not self.skips(cursor)] if self.skip_files else self.all
         )
+
+    def without(self, skip_files: frozenset[str] | None) -> FileLevelCursors:
+        """Return the cursors of the same parse with another skip set; the parse is not read again."""
+        other = copy.copy(self)
+        other._leave_out(skip_files)
+        return other
+
+    @cached_property
+    def skipped_lines(self) -> dict[Path, set[int]]:
+        """The lines that the preprocessor skipped, for each file of the parse (``skipped_ranges``)."""
+        return collect_skipped_lines(self.tu)
 
     def skips(self, cursor: cx.Cursor) -> bool:
         """Tell if *cursor* lies in a file of the skip set."""

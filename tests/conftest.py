@@ -491,6 +491,9 @@ def _stop_leftover_processes(marker_value: str) -> list[str]:
     SIGKILL and 1 s more: the temp dir goes next.  A zombie (a child of
     this process that ended) counts as stopped.  Linux only
     (``/proc/<pid>/environ``); elsewhere nothing is stopped.
+
+    The resource tracker of ``multiprocessing`` is no leftover: Python starts
+    one for the life of the process that uses "spawn", and it ends with it.
     """
     import signal
 
@@ -502,9 +505,11 @@ def _stop_leftover_processes(marker_value: str) -> list[str]:
             continue
         if _has_marker(pid, marker):
             try:
-                leftovers[pid] = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                cmdline = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
             except OSError:
                 continue  # gone
+            if "from multiprocessing.resource_tracker import main" not in cmdline:
+                leftovers[pid] = cmdline
     for pid in leftovers:
         _signal_process(pid, signal.SIGTERM)
     deadline = time.monotonic() + 5.0

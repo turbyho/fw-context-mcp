@@ -841,6 +841,7 @@ def test_the_tuning_list_is_the_list_of_the_decision():
         ("project", "name"),
         ("index", "index_refs"), ("index", "index_embeddings"), ("index", "rerank_top_k"),
         ("index", "min_dense_count"), ("index", "max_symbol_body_lines"), ("index", "purge_max_missing_percent"),
+        ("index", "jobs"),
         ("build", "timeout"), ("build", "clean"),
         ("llm", "enabled"), ("llm", "analyze_symbols"), ("llm", "analyze_vendor"), ("llm", "reranker_model"),
         ("cache_server", "token"), ("cache_server", "batch_size"), ("cache_server", "force"),

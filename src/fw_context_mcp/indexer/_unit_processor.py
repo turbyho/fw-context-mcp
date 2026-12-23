@@ -50,7 +50,7 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -256,15 +256,27 @@ def _parse_unit(
     from ._prepare import prepare_unit
 
     t_parse_start = time.monotonic()
+    prepared = skip_unparseable(unit, lambda: prepare_unit(
+        unit,
+        project_root,
+        with_refs=index_refs,
+        skip_files=skip_files,
+        decisions=decisions,
+        build_dir_patterns=build_dir_patterns,
+    ))
+    if prepared is None:
+        return ("skipped", None, None, None)
+    return ("updated", prepared, (t_parse_start, time.monotonic()), hashes)
+
+
+def skip_unparseable(unit, prepare: Callable[[], PreparedUnit]) -> PreparedUnit | None:
+    """Return what *prepare* gives for *unit*, or None with a warning when the unit cannot be parsed.
+
+    One unit that libclang cannot read must not stop the run.  A fault of
+    the database and an exception that is no fault of the unit do.
+    """
     try:
-        prepared = prepare_unit(
-            unit,
-            project_root,
-            with_refs=index_refs,
-            skip_files=skip_files,
-            decisions=decisions,
-            build_dir_patterns=build_dir_patterns,
-        )
+        return prepare()
     except sqlite3.Error:
         log.error("Fatal DB error parsing %s — stopping indexer", unit.file.name)
         raise
@@ -287,9 +299,7 @@ def _parse_unit(
             log.error("Fatal DB error parsing %s: %s — stopping indexer", unit.file.name, exc)
             raise
         log.warning("skip TU %s: %s", unit.file.name, exc)
-        return ("skipped", None, None, None)
-    t_parse_end = time.monotonic()
-    return ("updated", prepared, (t_parse_start, t_parse_end), hashes)
+        return None
 
 
 def _unchanged_entry(

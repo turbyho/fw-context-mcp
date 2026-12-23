@@ -1829,16 +1829,23 @@ def _index_owned(
     # name").  The index stays owned across every (variant, image)
     # build: a second run slipping in between two builds would index
     # against a database this one is still changing.
-    if multi:
-        exit_code = _run_multi(
-            args, cfg, project_root, project_id, db_path,
-            detected_system, run_kwargs,
-        )
-    else:
-        exit_code = _run_single(
-            args, cfg, project_root, project_id, db_path,
-            detected_system, bg, run_kwargs,
-        )
+    #
+    # The processes that parse the units belong to the command, thus they end
+    # with it, also when a signal or an error ends it.
+    from ..indexer._unit_workers import UnitWorkerPool
+
+    jobs = getattr(args, "jobs", None)
+    with UnitWorkerPool(cfg.index.jobs if jobs is None else jobs) as run_kwargs["worker_pool"]:
+        if multi:
+            exit_code = _run_multi(
+                args, cfg, project_root, project_id, db_path,
+                detected_system, run_kwargs,
+            )
+        else:
+            exit_code = _run_single(
+                args, cfg, project_root, project_id, db_path,
+                detected_system, bg, run_kwargs,
+            )
     # Again after a run that ended well: the builds of this run replaced the
     # builds that read an old copy, thus that copy goes now.  A run that
     # fails leaves the old index, and the old index reads the old copies.

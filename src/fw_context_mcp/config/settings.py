@@ -701,6 +701,11 @@ class IndexConfig:
     (``_deep_merge`` replaces lists),
     and ``[]`` makes every macro count.  See
     :data:`~fw_context_mcp.indexer.config_hash.DEFAULT_TRANSIENT_DEFINES`."""
+    jobs: int = 0
+    """The count of processes that parse the units of an index run.  0 (and a
+    negative number) is the automatic count: the physical cores, limited by
+    the free memory (``indexer/_jobs.py``).  1 uses no other process.  The
+    index is the same with each value."""
     purge_max_missing_percent: int = 20
     """Abort the automatic ghost-file purge when more than this percent of
     indexed files are missing from disk — guards against an offline network
@@ -1044,6 +1049,7 @@ _INDEX_FIELDS: list[tuple[str, str, str]] = [
     ("min_dense_count", "min_dense_count", "int"),
     ("max_symbol_body_lines", "max_symbol_body_lines", "int"),
     ("purge_max_missing_percent", "purge_max_missing_percent", "int"),
+    ("jobs", "jobs", "int"),
     ("transient_defines", "transient_defines", "list"),
 ]
 
@@ -1369,6 +1375,7 @@ _TUNING_KEYS: frozenset[tuple[str, str]] = frozenset({
     ("index", "min_dense_count"),
     ("index", "max_symbol_body_lines"),
     ("index", "purge_max_missing_percent"),
+    ("index", "jobs"),
     ("build", "timeout"),
     ("build", "clean"),
     ("llm", "enabled"),

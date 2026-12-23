@@ -143,6 +143,7 @@ class _FakeIndexCfg:
     vendor_paths: list = field(default_factory=list)
     project_paths: list = field(default_factory=list)
     transient_defines: list = field(default_factory=list)
+    jobs: int = 1
 
 
 @dataclass

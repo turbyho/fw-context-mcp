@@ -192,6 +192,11 @@ def main() -> None:
                               "A [[build.variants]] entry adds to this.")
     p_index.add_argument("--name", metavar="NAME", help="Project name override")
     p_index.add_argument("--no-refs", action="store_true", help="Skip cross-reference indexing (on by default)")
+    p_index.add_argument(
+        "-j", "--jobs", type=_positive_int, metavar="N", default=None,
+        help="Parse with N processes (default: [index] jobs, or one for each physical core that the free memory "
+             "permits). 1 uses no other process. The index is the same with each value",
+    )
     p_index.add_argument("--no-embeddings", action="store_true", dest="no_embeddings", help="Skip embedding generation")
     p_index.add_argument(
         "--embeddings",

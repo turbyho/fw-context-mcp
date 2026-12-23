@@ -69,7 +69,6 @@ from .models import (
     Symbol,
 )
 from .nvic import runtime_vector_reference
-from .skipped_ranges import collect_skipped_lines
 
 if TYPE_CHECKING:
     # `_slots` imports this module: the walk of the slots uses its helpers.
@@ -2612,6 +2611,19 @@ def _parse_diagnostics(tu: cx.TranslationUnit) -> tuple[int, bool, str]:
         where = f" ({Path(first.location.file.name).name}:{first.location.line})"
     return len(errors), fatal, f"{first.spelling}{where}"[:300]
 
+def _parse(unit: CompilationUnit) -> cx.TranslationUnit:
+    return _get_index().parse(
+        str(unit.file),
+        args=unit.clang_args,
+        options=cx.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD,
+    )
+
+
+def parse_unit(unit: CompilationUnit) -> FileLevelCursors:
+    """Parse *unit* for :func:`extract_all`, with no file skipped."""
+    return FileLevelCursors(_parse(unit), unit.directory)
+
+
 def extract_all(
     unit: CompilationUnit,
     with_refs: bool = False,
@@ -2619,8 +2631,12 @@ def extract_all(
     return_tu: bool = False,
     skip_files: set[str] | frozenset[str] | None = None,
     decisions: TypeDecisions | None = None,
+    parsed: FileLevelCursors | None = None,
 ) -> ExtractionResult:
     """Parse one translation unit and return extracted symbols, references, and inheritance.
+
+    *parsed* is the parse of the unit that the caller made with
+    :func:`parse_unit`; without it, this function parses.
 
     *decisions* are the decisions of the build about the places of the
     types (``_odr.py``): the C++ definitions that the ODR makes one, whose
@@ -2664,7 +2680,7 @@ def extract_all(
         subsequent translation units).
     """
     with type_decisions(decisions if decisions is not None else TypeDecisions()) as record:
-        result = _extract_all(unit, with_refs, return_tu=return_tu, skip_files=skip_files)
+        result = _extract_all(unit, with_refs, return_tu=return_tu, skip_files=skip_files, parsed=parsed)
     result.place_files = frozenset(record.files)
     result.template_keys = frozenset(record.templates)
     return result
@@ -2676,6 +2692,7 @@ def _extract_all(
     *,
     return_tu: bool,
     skip_files: set[str] | frozenset[str] | None,
+    parsed: FileLevelCursors | None,
 ) -> ExtractionResult:
     """The body of ``extract_all``, inside the context of its merged marks."""
     import logging
@@ -2685,22 +2702,19 @@ def _extract_all(
     # The lambdas of an earlier unit are no lambdas of this one.
     _SEEN_LAMBDAS.by_closure = {}
 
-    def _parse() -> cx.TranslationUnit:
-        return _get_index().parse(
-            str(unit.file),
-            args=unit.clang_args,
-            options=cx.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD,
-        )
-
-    tu = _parse()
+    if parsed is None:
+        parsed = parse_unit(unit)
+    tu = parsed.tu
     _t_parse = _time.monotonic() - _t_start
     parse_errors, parse_fatal, parse_first_error = _parse_diagnostics(tu)
     # A missing header is always a fatal error.
-    missing_includes = find_missing_includes(tu, unit.clang_args, unit.directory, _parse) if parse_fatal else []
+    missing_includes = find_missing_includes(
+        tu, unit.clang_args, unit.directory, lambda: _parse(unit),
+    ) if parse_fatal else []
 
     # Every pass below takes its cursors from here.  The set of the caller is
     # mutable (it lives in runner.py); the unit gets a frozen view of it.
-    cursors = FileLevelCursors(tu, unit.directory, frozenset(skip_files) if skip_files else None)
+    cursors = parsed.without(frozenset(skip_files) if skip_files else None)
     _resolve = cursors.resolve
 
     # --- Symbols ---
@@ -2749,7 +2763,7 @@ def _extract_all(
             virtual_methods.append(cursor)
         _process_one_symbol(cursor, symbols, seen_usrs, class_cursors, anon_usr_to_field, _log)
 
-    skipped = collect_skipped_lines(tu)
+    skipped = cursors.skipped_lines
     _newly_seen.update(
         path for path, lines in macro_lines.items()
         if path not in _newly_seen and not lines <= skipped.get(Path(path), set())

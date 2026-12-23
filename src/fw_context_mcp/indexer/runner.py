@@ -110,6 +110,7 @@ from .manifest import fatal_fields
 from .ops import _normalize_file_path, store_texts
 
 if TYPE_CHECKING:
+    from ._unit_workers import UnitWorkerPool, UnitWorkers
     from ._usr import TypeDecisions
 
 log = logging.getLogger(__name__)
@@ -735,6 +736,31 @@ def _changed_templates(before: TypeDecisions, after: TypeDecisions) -> set[str]:
     }
 
 
+def _prepare_unit_of_run(
+    workers: UnitWorkers | None,
+    index: int,
+    unit,
+    index_refs: bool,
+    skip_files: set[str],
+    hashes: tuple[str, str],
+    decisions: TypeDecisions,
+    project_root: Path,
+    build_dir_patterns: list[str] | None,
+):
+    """Return what ``_parse_unit`` gives for the unit at *index*, from *workers* when a process prepared it.
+
+    A process prepared the unit with a predicted skip set.  When it was
+    wrong, or no process has the unit, this process does the work.
+    """
+    if workers is not None:
+        result = workers.take(index, skip_files)
+        if result is not None:
+            if result.prepared is None:
+                return ("skipped", None, None, None)
+            return ("updated", result.prepared, (0.0, result.seconds), hashes)
+    return _parse_unit(unit, index_refs, skip_files, hashes, decisions, project_root, build_dir_patterns)
+
+
 def _store_units_again(
     indexes: list[int],
     types: TypeDecisions,
@@ -752,6 +778,7 @@ def _store_units_again(
     vendor_patterns: list[str],
     project_patterns: list[str],
     build_dir_patterns: list[str] | None,
+    workers: UnitWorkers | None,
 ) -> tuple[set[str], set[str]]:
     """Parse and store the units at *indexes* (positions in *units*) after the loop, in the order given.
 
@@ -763,11 +790,19 @@ def _store_units_again(
     existing_files = get_file_hashes(conn, config_hash)
     stored: set[str] = set()
     failed: set[str] = set()
+    skips = {
+        index: frozenset(skip_form(
+            files_claimed_before(ownership, decisions[index].key, units[index].language), project_root,
+        ))
+        for index in indexes
+    }
+    if workers is not None:
+        workers.start_known([(index, skips[index]) for index in indexes], types)
     for index in indexes:
         unit, decision = units[index], decisions[index]
-        skip = frozenset(skip_form(files_claimed_before(ownership, decision.key, unit.language), project_root))
-        status, prepared, timing, _ = _parse_unit(
-            unit, index_refs, set(skip), decision.hashes, types, project_root, build_dir_patterns,
+        status, prepared, timing, _ = _prepare_unit_of_run(
+            workers, index, unit, index_refs, set(skips[index]), decision.hashes, types, project_root,
+            build_dir_patterns,
         )
         headers = None
         if status == "updated":
@@ -816,6 +851,7 @@ def _settle_shadowed_symbols(
     vendor_patterns: list[str],
     project_patterns: list[str],
     build_dir_patterns: list[str] | None,
+    workers: UnitWorkers | None,
 ) -> int:
     """Give each symbol the row that it has in a full run, and return the number of stored units.
 
@@ -858,7 +894,7 @@ def _settle_shadowed_symbols(
         conn=conn, config_hash=config_hash, units=units, decisions=decisions, tu_headers=tu_headers,
         reparsed_tus=reparsed_tus, fatal_listings=fatal_listings,
         project_root=project_root, db_path=db_path, index_refs=index_refs,
-        vendor_patterns=vendor_patterns, project_patterns=project_patterns, build_dir_patterns=build_dir_patterns,
+        vendor_patterns=vendor_patterns, project_patterns=project_patterns, build_dir_patterns=build_dir_patterns, workers=workers,
     )
     settle_stale_files(conn, config_hash)
     conn.commit()
@@ -886,6 +922,7 @@ def _settle_odr_merge(
     vendor_patterns: list[str],
     project_patterns: list[str],
     build_dir_patterns: list[str] | None,
+    workers: UnitWorkers | None,
 ) -> int:
     """Decide the places of the C++ types from the definitions of all units, and parse again each unit whose rows change.
 
@@ -975,7 +1012,7 @@ def _settle_odr_merge(
         conn=conn, config_hash=config_hash, units=units, decisions=decisions, tu_headers=tu_headers,
         reparsed_tus=reparsed_tus, fatal_listings=fatal_listings,
         project_root=project_root, db_path=db_path, index_refs=index_refs,
-        vendor_patterns=vendor_patterns, project_patterns=project_patterns, build_dir_patterns=build_dir_patterns,
+        vendor_patterns=vendor_patterns, project_patterns=project_patterns, build_dir_patterns=build_dir_patterns, workers=workers,
     )
     failed_paths = ({path_of(index) for index in affected} & failed) | failed_now
     for path in sorted(failed_paths):
@@ -1283,6 +1320,7 @@ def run(
     defer_cleanup: bool = False,
     transient_defines: Collection[str] = DEFAULT_TRANSIENT_DEFINES,
     record_git: bool = True,
+    worker_pool: UnitWorkerPool | None = None,
 ) -> str:
     """Index a project: parse translation units, extract symbols, and store to SQLite.
 
@@ -1812,6 +1850,24 @@ def run(
 
     log.info("", extra={"phase": f"Parsing ({len(units)} TUs)"})
 
+    # The preparation of the units can run in processes.  This loop keeps the
+    # order: it decides the owner of each file, and it stores the units one
+    # after the other.
+    workers = None
+    if worker_pool is not None:
+        workers = worker_pool.start(
+            units, to_parse=sum(not decision.unchanged for decision in decisions),
+            project_root=project_root, build_dir_patterns=build_dir_patterns, with_refs=index_refs,
+        )
+    if workers is not None:
+        workers.start(
+            [
+                skip_form(ownership.files_of(decision.key), project_root) if decision.unchanged else index
+                for index, decision in enumerate(decisions)
+            ],
+            odr_decisions,
+        )
+
     # Single sequential loop with per-TU write lock for responsiveness.
     # The lock is acquired and released for each translation unit, thus
     # each store is short.  The manual operations of the project
@@ -1843,8 +1899,8 @@ def run(
         if decision.unchanged:
             check_status, prepared, parse_timing = "unchanged", None, None
         else:
-            check_status, prepared, parse_timing, _ = _parse_unit(
-                unit, index_refs, skip_files, hashes, odr_decisions, project_root, build_dir_patterns,
+            check_status, prepared, parse_timing, _ = _prepare_unit_of_run(
+                workers, i, unit, index_refs, skip_files, hashes, odr_decisions, project_root, build_dir_patterns,
             )
 
         # Snapshot the skip set BEFORE folding in this TU's own files.
@@ -2017,7 +2073,7 @@ def run(
         unit_headers=c_unit_headers, tu_headers=tu_headers, reparsed_tus=reparsed_tus, fatal_listings=fatal_listings,
         manifest_lookup=manifest_lookup, project_root=project_root,
         db_path=db_path, index_refs=index_refs, vendor_patterns=vendor_patterns,
-        project_patterns=project_patterns_list, build_dir_patterns=build_dir_patterns,
+        project_patterns=project_patterns_list, build_dir_patterns=build_dir_patterns, workers=workers,
     )
     # After the merge of the types, which changes the USRs of the symbols.
     updated += _settle_shadowed_symbols(
@@ -2025,8 +2081,10 @@ def run(
         tu_headers=tu_headers, reparsed_tus=reparsed_tus, fatal_listings=fatal_listings,
         project_root=project_root, db_path=db_path,
         index_refs=index_refs, vendor_patterns=vendor_patterns, project_patterns=project_patterns_list,
-        build_dir_patterns=build_dir_patterns,
+        build_dir_patterns=build_dir_patterns, workers=workers,
     )
+    if worker_pool is not None:
+        worker_pool.stop()
     _settle_texts(
         conn, config_hash, units, decisions, tu_headers, build_dir_patterns, project_root, db_path.parent,
     )

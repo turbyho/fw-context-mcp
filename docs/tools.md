@@ -76,6 +76,7 @@ fw-context index --vendor-paths sdk third_party --project-paths src lib
 | `--vendor-paths DIR…` | `[index] vendor_paths` | Vendor and SDK directories, added to the directories that the build system detects. The option replaces `[index] vendor_paths`. A `[[build.variants]]` entry adds its own directories to it. |
 | `--project-paths DIR…` | `[index] project_paths` | Project directories. They win over each vendor pattern. The option replaces `[index] project_paths`. A `[[build.variants]]` entry adds its own directories to it. |
 | `--name NAME` | directory name | Project name override |
+| `-j N`, `--jobs N` | `[index] jobs` (automatic) | Parse the translation units with N processes. The automatic count is one process for each physical core, and fewer when the free memory is short. `--jobs 1` uses no other process. The index is the same with each value. |
 | `--no-refs` | off | Skip cross-reference / call graph indexing |
 | `--embeddings` | `[index] index_embeddings` (`true`) | Generate symbol embeddings |
 | `--no-embeddings` | off | Skip embedding generation. Wins over `--embeddings`. |
@@ -4262,7 +4263,10 @@ For manual recovery, use `reindex_file` or `fw-context index`.
 ```
 1. Read compile_commands.json → extract translation units (file + compiler args)
 
-2. For each translation unit (sequential, per-TU write lock):
+2. For each translation unit, in processes ([index] jobs). The main process
+   gives each header to its first unit in the order of the run, and stores
+   the units in that order, thus the index does not depend on the count of
+   processes:
    Parse with libclang using exact compiler flags (-I, -D, -std, --target)
    Traverse AST → extract all symbols (no source filtering: fw-context
    indexes everything from compile_commands.json and the includes)
@@ -4274,8 +4278,8 @@ For manual recovery, use `reindex_file` or `fw-context index`.
    indexer/skipped_ranges.py) → blank each inactive #if line in
    files.content and symbols.source; line numbers do not move;
    comments and preprocessor directives stay
-   Release the write lock between translation units, thus each store is
-   short. The other writers of the project hold the index lock too, thus
+   The main process takes the write lock for the store of one translation
+   unit, thus each store is short. The other writers of the project hold the index lock too, thus
    they never interleave with the run. `reindex_file`, `reset_index`,
    `fw-context db delete` and `fw-context db cleanup` stop a background
    run, and refuse to start while a manual run holds the index.

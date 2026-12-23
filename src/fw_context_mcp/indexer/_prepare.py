@@ -106,12 +106,14 @@ def prepare_unit(
     skip_files: Collection[str] | None,
     decisions: TypeDecisions | None,
     build_dir_patterns: list[str] | None,
+    parsed: FileLevelCursors | None = None,
 ) -> PreparedUnit:
     """Parse *unit* and give all that the index stores of it.
 
     *skip_files* holds the canonical paths of the files that the listings
     before this one own.  *decisions* are the decisions of the build about
-    the places of the types (``extract_all``).
+    the places of the types (``extract_all``).  *parsed* is the parse of the
+    unit when the caller made it already (``symbols.parse_unit``).
 
     Raises what the parse raises: the caller decides if the unit is left out.
     """
@@ -119,7 +121,7 @@ def prepare_unit(
 
     result = extract_all(
         unit, with_refs=with_refs, return_tu=True, skip_files=set(skip_files) if skip_files else None,
-        decisions=decisions,
+        decisions=decisions, parsed=parsed,
     )
     return prepare_result(unit, result, project_root, skip_files=skip_files, build_dir_patterns=build_dir_patterns)
 
