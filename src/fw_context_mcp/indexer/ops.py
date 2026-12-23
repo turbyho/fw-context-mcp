@@ -49,7 +49,6 @@ import hashlib
 import logging
 import sqlite3
 import time
-from functools import cache
 
 try:
     from clang.cindex import TranslationUnitLoadError
@@ -64,6 +63,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     # Type-only import: fw_context_mcp.indexer.symbols pulls in libclang at
     # import time, and ops is imported on paths that never parse.
+    from fw_context_mcp.indexer._file_level import FileLevelCursors
     from fw_context_mcp.indexer._slots import SlotFacts
     from fw_context_mcp.indexer.symbols import ExtractionResult
 
@@ -296,6 +296,7 @@ def _build_filtered_file_content(
     skip_files: frozenset[str] | None = None,
     refresh_paths: set[str] | None = None,
     skipped: dict[Path, set[int]] | None = None,
+    cursors: FileLevelCursors | None = None,
 ) -> tuple[int, list[dict]]:
     """Find the active lines of each file of a TU, store ifdef-filtered content.
 
@@ -335,6 +336,9 @@ def _build_filtered_file_content(
     outside (framework headers from PlatformIO, ESP-IDF, Zephyr modules)
     are stored with their absolute path so ``search_content`` can find
     them.
+
+    *cursors* are the file-level cursors of *existing_tu*, without the files
+    of *skip_files*: the extraction of the unit read them already.
 
     Returns:
         ``(filled_count, headers)`` where *filled_count* is the number of
@@ -461,39 +465,21 @@ def _build_filtered_file_content(
             active.setdefault(fname, set()).add(loc.line)
 
     # ── Collect active lines from all header files in a single AST traversal ──
-    # When *skip_files* is provided, subtrees of already-processed headers
-    # are skipped — content for those files was already stored during the
-    # first TU that included them.  Without this integration,
-    # _collect_all_active_lines would walk headers that extract_all skipped,
-    # producing content rows with no matching symbol rows (data inconsistency).
-    def _collect_all_active_lines(root_cursor) -> None:
-        """Walk the AST and add extent line ranges keyed by source file."""
-        if skip_files:
-            from fw_context_mcp.indexer.symbols import _iter_cursor_skip
+    # The subtrees of already-processed headers are not in the walk — content
+    # for those files was already stored during the first TU that included
+    # them.  A walk of headers that extract_all skipped gave content rows with
+    # no matching symbol rows (data inconsistency).
+    if cursors is None:
+        from fw_context_mcp.indexer._file_level import FileLevelCursors
 
-            # Per-TU resolve function with its own lru_cache.
-            # Each _build_filtered_file_content call uses a fresh cache
-            # because *unit.directory* differs per TU.  Within a single
-            # content-fill walk (~100K cursors, ~1K unique files), the
-            # cache hits ~99 % of resolve calls.
-            @cache
-            def _res(path: str) -> Path:
-                p = Path(path)
-                return canonical_path(unit.directory / p)
-
-            walker = _iter_cursor_skip(root_cursor, skip_files, _res)
-        else:
-            walker = root_cursor.walk_preorder()
-
-        for cursor in walker:
-            if cursor.location.file:
-                fname = str(cursor.location.file.name)
-                extent = cursor.extent
-                if extent.start.file and extent.end.file:
-                    for line in range(extent.start.line, extent.end.line + 1):
-                        active.setdefault(fname, set()).add(line)
-
-    _collect_all_active_lines(tu.cursor)
+        cursors = FileLevelCursors(tu, unit.directory, skip_files)
+    for cursor in cursors.walk():
+        if cursor.location.file:
+            extent = cursor.extent
+            if extent.start.file and extent.end.file:
+                active.setdefault(str(cursor.location.file.name), set()).update(
+                    range(extent.start.line, extent.end.line + 1)
+                )
 
     # Neither source above can tell an inactive #if branch from live code.
     # The tokens come from a raw lexer, which does no preprocessing, and an
@@ -1586,6 +1572,7 @@ def store_symbols_for_unit(
         # `tu` the callee parses its own, and the empty map that `skipped`
         # holds in that case would turn the filter off for every file of it.
         skipped=skipped if tu is not None else None,
+        cursors=result.cursors,
     )
     _t_content = time.monotonic() - _t_content
 

@@ -44,11 +44,11 @@ The resolution over all the units of a build is ``_slot_resolution``
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from . import symbols as _sym
+from ._file_level import FileLevelCursors
 from ._libclang import cindex as cx
 from ._usr import cursor_usr
 from .models import SlotArgument, SlotEscape, SlotFlow, SlotSite, SlotSource
@@ -1633,12 +1633,15 @@ def _walk(
     root: cx.Cursor,
     path: list[cx.Cursor],
     caller: str | None,
-    skip_files: frozenset[str] | None,
-    resolve: Callable[[str], Path],
+    cursors: FileLevelCursors | None,
     *,
     nested_definitions: bool,
 ) -> None:
     """Give each cursor below *root* to *collector*, with its path and its code key.
+
+    With *cursors*, *root* is the root of the unit: the walk starts from its
+    file-level cursors and leaves out the files of its skip set.  Without
+    it, the walk takes each cursor below *root*.
 
     *nested_definitions* False leaves out a function or a class that is
     defined inside the body (a method of a local class): in an instance
@@ -1646,7 +1649,9 @@ def _walk(
     call names it (``symbols._body_cursors``).
     """
     collector.start_walk(instance=not nested_definitions)
-    stack: list[tuple[cx.Cursor, Iterator[cx.Cursor], str | None]] = [(root, _children(root), caller)]
+    stack: list[tuple[cx.Cursor, Iterator[cx.Cursor], str | None]] = [
+        (root, iter(cursors.own) if cursors is not None else _children(root), caller)
+    ]
     while stack:
         parent, children, code = stack[-1]
         cursor = next(children, None)
@@ -1657,8 +1662,7 @@ def _walk(
         kind = _kind(cursor)
         if kind is None:
             continue
-        place = cursor.location
-        if skip_files and place.file is not None and str(resolve(place.file.name)) in skip_files:
+        if cursors is not None and cursors.skips(cursor):
             continue
         is_definition = kind in _FUNCTIONS and cursor.is_definition()
         if not nested_definitions and (is_definition or kind in _sym._INSTANCE_CLASS_KINDS):
@@ -1674,14 +1678,12 @@ def _walk(
 
 
 def collect_slot_facts(
-    tu: cx.TranslationUnit,
-    skip_files: frozenset[str] | None,
-    resolve: Callable[[str], Path],
+    cursors: FileLevelCursors,
     instances: Sequence[cx.Cursor] = (),
 ) -> SlotFacts:
-    """Walk *tu* and the bodies of its template *instances*, and give their slot facts (see the module docstring).
+    """Walk the unit of *cursors* and the bodies of its template *instances*, and give their slot facts (see the module docstring).
 
-    A subtree of a file in *skip_files* is left out, as in the walk of the
+    A subtree of a file in the skip set of *cursors* is left out, as in the walk of the
     references: an earlier unit gave its facts.  The code key of a cursor
     is the function whose definition holds it, or the lambda whose body
     holds it.
@@ -1696,10 +1698,10 @@ def collect_slot_facts(
     of the skip set, as the calls of the instances are.
     """
     collector = _Collector()
-    root = tu.cursor
-    _walk(collector, root, [root], None, skip_files, resolve, nested_definitions=True)
+    root = cursors.root
+    _walk(collector, root, [root], None, cursors, nested_definitions=True)
     for definition in instances:
-        _walk(collector, definition, [definition], _sym._code_usr(definition), None, resolve,
+        _walk(collector, definition, [definition], _sym._code_usr(definition), None,
               nested_definitions=False)
     facts = collector.facts
     # A macro that expands more than one time at one place

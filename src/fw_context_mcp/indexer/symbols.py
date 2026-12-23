@@ -22,10 +22,8 @@ For each translation unit it produces:
   cursor stream, trading memory for speed (no re-parse).
 
 * **Skip-files optimisation** — when a header was already visited by an
-  earlier TU, its subtree is skipped during subsequent walks.
-  ``_iter_cursor_skip`` uses a manual stack (instead of native
-  ``walk_preorder``) to support subtree omission.  The native method is ~3×
-  faster and is used when *skip_files* is empty.
+  earlier TU, its subtree is skipped during subsequent walks.  All walks
+  take their cursors from one ``FileLevelCursors`` (``_file_level.py``).
 
 * **Function pointers** — the walk gives an ``indirect`` reference for each
   function whose address the code takes (``_emit_fn_ptr_targets``,
@@ -53,11 +51,10 @@ import re
 import threading
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..path_key import canonical_path
+from ._file_level import FileLevelCursors
 from ._libclang import cindex as cx
 from ._missing_include import MissingInclude, find_missing_includes
 from ._overrides import VIRTUAL_METHOD_KINDS, extract_overrides
@@ -118,55 +115,6 @@ def _get_index() -> cx.Index:
             if _INDEX is None:
                 _INDEX = cx.Index.create()
     return _INDEX
-
-
-def _iter_cursor_skip(
-    root_cursor: cx.Cursor,
-    skip_files: frozenset[str],
-    resolve_fn: Callable[[str], Path],
-) -> Generator[cx.Cursor, None, None]:
-    """Pre-order AST walk that skips subtrees of already processed source files.
-
-    When a cursor's source file is in *skip_files*, the cursor and its
-    entire subtree are omitted from the traversal — children are never
-    pushed onto the stack.
-
-    Uses a manual stack instead of the native ``walk_preorder``, which
-    does not support subtree skipping.  The native method is about 3×
-    faster (implemented in C) and is used when *skip_files* is empty.
-
-    Each yielded cursor is guaranteed NOT to originate from a file in
-    *skip_files*, so the caller does not need to re-check.
-
-    Args:
-        root_cursor: The top-level ``TRANSLATION_UNIT`` cursor.
-        skip_files: Frozen set of resolved file paths to skip.
-            A frozen set avoids accidental mutation across call sites.
-        resolve_fn: Path resolver (typically an ``@lru_cache``-decorated
-            local function in ``extract_all``).  Each call resolves a
-            libclang file name string to a canonical ``Path``.
-
-    Yields:
-        Libclang cursors in pre-order, skipping any whose source file
-        is in *skip_files*.
-    """
-    stack: list[cx.Cursor] = [root_cursor]
-    while stack:
-        c = stack.pop()
-        loc = c.location
-        if loc.file:
-            fname = str(resolve_fn(str(loc.file.name)))
-            if fname in skip_files:
-                continue  # omit cursor + subtree
-
-        yield c
-
-        # Push children in reverse order for pre-order semantics.
-        # Materializing into a list is necessary — get_children()
-        # returns a lazy iterable, and reversed() needs a sequence.
-        children = list(c.get_children())
-        for child in reversed(children):
-            stack.append(child)
 
 
 # Frozen set for O(1) containment check on cursor kind during the symbol
@@ -276,9 +224,7 @@ def _is_anonymous_struct_or_union(cursor: cx.Cursor) -> bool:
 
 
 def _build_anon_usr_to_field(
-    tu_cursor: cx.Cursor,
-    skip_files: frozenset[str] | None = None,
-    resolve_fn: Callable[[str], Path] | None = None,
+    cursors: FileLevelCursors,
 ) -> dict[str, str]:
     """Build a mapping from anonymous struct/union USR → enclosing field name.
 
@@ -290,21 +236,18 @@ def _build_anon_usr_to_field(
     structs defined as ``struct { ... } _payload;`` get indexed with the
     field name (``_payload``) instead of ``"(unnamed struct at ...)"``.
 
-    When *skip_files* and *resolve_fn* are provided, subtrees rooted in
-    already-processed header files are skipped via an early-return in
-    the internal ``_walk`` function.  The skip check covers all cursor
-    kinds — not just the ones ``_walk`` recurses into — keeping the
-    guard consistent with ``_iter_cursor_skip`` semantics.
+    A subtree of a file in the skip set of *cursors* is left out, as in
+    ``FileLevelCursors.walk``: the check covers all cursor kinds, and not
+    only the ones that ``_walk`` goes into.
     """
     mapping: dict[str, str] = {}
 
-    def _walk(cursor: cx.Cursor) -> None:
-        if skip_files and resolve_fn:
-            loc = cursor.location
-            if loc.file:
-                fpath = str(resolve_fn(str(loc.file.name)))
-                if fpath in skip_files:
-                    return  # omit subtree from already-processed header
+    # *unit* is an argument and not a name of the closure: a recursive closure
+    # holds itself, thus the parse stayed in memory until the garbage
+    # collector ran.
+    def _walk(cursor: cx.Cursor, unit: FileLevelCursors) -> None:
+        if unit.skips(cursor):
+            return  # omit subtree from already-processed header
 
         if cursor.kind == cx.CursorKind.FIELD_DECL:
             for child in cursor.get_children():
@@ -319,12 +262,12 @@ def _build_anon_usr_to_field(
             cx.CursorKind.UNION_DECL,
             cx.CursorKind.CLASS_DECL,
             cx.CursorKind.NAMESPACE,
-            cx.CursorKind.TRANSLATION_UNIT,
         ):
             for child in cursor.get_children():
-                _walk(child)
+                _walk(child, unit)
 
-    _walk(tu_cursor)
+    for cursor in cursors.own:
+        _walk(cursor, cursors)
     return mapping
 
 
@@ -728,23 +671,20 @@ def _split_macro_definition(tokens: list) -> tuple[bool, str, str]:
     return True, params, value
 
 
-def _extract_macros(tu_cursor: cx.Cursor, resolve_fn, skip_files=None) -> list[Macro]:
-    """Extract ``#define`` macro definitions, skipping headers in *skip_files*.
+def _extract_macros(cursors: FileLevelCursors) -> list[Macro]:
+    """Extract the ``#define`` macro definitions of the files that the unit extracts.
 
-    Uses the module-level ``_log`` logger — no logging changes needed
-    when the *skip_files* parameter is supplied.
+    A macro definition is always at the file level, thus no walk is necessary.
     """
     macros: list[Macro] = []
-    for child in tu_cursor.get_children():
+    for child in cursors.own:
         if child.kind != cx.CursorKind.MACRO_DEFINITION:
             continue
         loc = child.location
         if not loc.file:
             continue
 
-        fpath = str(resolve_fn(loc.file.name))
-        if skip_files and fpath in skip_files:
-            continue  # macro from already processed header
+        fpath = str(cursors.resolve(loc.file.name))
 
         # The tokens answer every question about the shape of the #define,
         # thus they are read once and `_split_macro_definition` reads them.
@@ -1310,19 +1250,14 @@ def _emit_fn_ptr_targets(
 
 
 def _build_refs(
-    tu: cx.TranslationUnit,
+    cursors: FileLevelCursors,
     tu_path_str: str,
-    resolve_fn,
-    anon_usr_to_field: dict[str, str],
-    _log,
-    skip_files: frozenset[str] | None = None,
 ) -> tuple[list[Reference], list[cx.Cursor], dict[str, InternalDecl]]:
     """Walk the TU AST extracting references.
 
-    When *skip_files* is a non-empty frozenset, subtrees of already
-    processed headers are skipped via :func:`_iter_cursor_skip` —
-    references from those headers were already captured during the
-    first TU that included them.
+    The subtrees of already processed headers are not in the walk of
+    *cursors*: their references were captured during the first TU that
+    included them.
 
     **Phase 1 — AST walk**: traverses the translation unit in pre-order.
     A ``fn_stack`` tracks the enclosing function for each cursor — needed
@@ -1362,13 +1297,10 @@ def _build_refs(
     # USR, in the order of the walk (see _walk_template_instances).
     instance_seeds: dict[str, cx.Cursor] = {}
 
-    for cursor in (
-        _iter_cursor_skip(tu.cursor, skip_files, resolve_fn)
-        if skip_files
-        else tu.cursor.walk_preorder()
-    ):
+    resolve_fn = cursors.resolve
+    for cursor in cursors.walk():
         _cl = cursor.location
-        _cl_file = str(canonical_path(_cl.file.name)) if _cl and _cl.file else None
+        _cl_file = str(resolve_fn(_cl.file.name)) if _cl and _cl.file else None
         _cl_line = _cl.line if _cl else -1
         # Pop condition 1 — file mismatch: the top-of-stack function was
         # defined in the TU's own file (tu_path_str) but the cursor is now
@@ -1725,7 +1657,7 @@ _DECLARATION_SCOPES = frozenset({
 })
 
 
-def _weak_usrs(tu_cursor: cx.Cursor) -> set[str]:
+def _weak_usrs(cursors: FileLevelCursors) -> set[str]:
     """Return the USRs that a declaration of the translation unit makes weak.
 
     GCC defines a symbol weakly when one declaration of it in the
@@ -1735,8 +1667,8 @@ def _weak_usrs(tu_cursor: cx.Cursor) -> set[str]:
     tokens name the macro (`__weak`, `__WEAK`) and not the attribute.  The
     declaration that holds it, pretty printed with no body, names it:
     `__attribute__((weak)) void f(void)`.  A definition does not print an
-    attribute that it inherits, thus each declaration is read, and the
-    walk does not skip headers that an earlier translation unit read.
+    attribute that it inherits, thus each declaration is read, also in the
+    headers that an earlier translation unit read (``cursors.all``).
 
     Only a declaration with external linkage and with an attribute is
     printed.  Not seen: `#pragma weak` (libclang gives no attribute for
@@ -1745,10 +1677,10 @@ def _weak_usrs(tu_cursor: cx.Cursor) -> set[str]:
     (`extern void f(void) __attribute__((weak));`), which the walk of the
     file level does not reach.
     """
-    policy = cx.PrintingPolicy.create(tu_cursor)
+    policy = cx.PrintingPolicy.create(cursors.root)
     policy.set_property(cx.PrintingPolicyProperty.TerseOutput, 1)
     found: set[str] = set()
-    work = list(tu_cursor.get_children())
+    work = list(cursors.all)
     while work:
         cursor = work.pop()
         if cursor.kind in _DECLARATION_SCOPES:
@@ -2639,6 +2571,9 @@ class ExtractionResult:
     # The lines that the preprocessor skipped (skipped_ranges), None when the
     # caller must read them from the parse.
     skipped: dict[Path, set[int]] | None = None
+    # The file-level cursors of *tu*, for the text of the files
+    # (``ops._build_filtered_file_content``).  None without *tu*.
+    cursors: FileLevelCursors | None = None
     # The file key of each place that a USR of the parse holds, as a mark or
     # left out by the merge, and the merge key of each class template whose
     # place it looked for in the build (``_usr.type_decisions``): a change of
@@ -2763,25 +2698,10 @@ def _extract_all(
     # A missing header is always a fatal error.
     missing_includes = find_missing_includes(tu, unit.clang_args, unit.directory, _parse) if parse_fatal else []
 
-    cwd = unit.directory
-
-    # maxsize=None — the cache lives only for this extract_all() call
-    # (one TU).  Even 10 000 unique header paths (~2 MB) is negligible,
-    # and unbounded cache avoids eviction churn during the AST walk.
-    # canonical_path and not Path.resolve: skip_files holds the paths of
-    # db._owners.skip_form, which come from the index keys, and a key has
-    # the case of the disk (path_key).  A header that libclang names in a
-    # different case is the same file on Windows and macOS.
-    @cache
-    def _resolve(path: str) -> Path:
-        return canonical_path(cwd / path)
-
-    # Convert mutable set to frozen for hash-consistency across call sites.
-    # The mutable set lives in runner.py; each extract_all call gets a
-    # stable frozen view that cannot be accidentally mutated.
-    _skip_frozen: frozenset[str] | None = (
-        frozenset(skip_files) if skip_files else None
-    )
+    # Every pass below takes its cursors from here.  The set of the caller is
+    # mutable (it lives in runner.py); the unit gets a frozen view of it.
+    cursors = FileLevelCursors(tu, unit.directory, frozenset(skip_files) if skip_files else None)
+    _resolve = cursors.resolve
 
     # --- Symbols ---
     symbols: list[Symbol] = []
@@ -2792,9 +2712,7 @@ def _extract_all(
 
     # Pre-scan: map anonymous struct/union USRs to their field names
     # (e.g. struct { ... } _radio_cmd;  →  anon_usr → "_radio_cmd")
-    anon_usr_to_field = _build_anon_usr_to_field(
-        tu.cursor, skip_files=_skip_frozen, resolve_fn=_resolve,
-    )
+    anon_usr_to_field = _build_anon_usr_to_field(cursors)
 
     tu_path_str = str(_resolve(tu.spelling))
 
@@ -2809,12 +2727,7 @@ def _extract_all(
     # kept the file from the unit that compiles it: the symbols were missing.
     macro_lines: dict[str, set[int]] = {}
 
-    if _skip_frozen:
-        _skipper = _iter_cursor_skip(tu.cursor, _skip_frozen, _resolve)
-    else:
-        _skipper = tu.cursor.walk_preorder()
-
-    for cursor in _skipper:
+    for cursor in cursors.walk():
         if cursor.location.file:
             fpath = str(_resolve(str(cursor.location.file.name)))
             if fpath not in _newly_seen:
@@ -2844,7 +2757,7 @@ def _extract_all(
 
     # Weakness is a fact of the object file: any declaration of the TU,
     # also one in a header that the walk above skipped, can make it.
-    weak = _weak_usrs(tu.cursor)
+    weak = _weak_usrs(cursors)
     for symbol in symbols:
         if symbol.usr in weak:
             symbol.is_weak = True
@@ -2857,12 +2770,12 @@ def _extract_all(
     overrides = extract_overrides(virtual_methods, _code_usr)
 
     # --- Macro definitions (#define) ---
-    macros = _extract_macros(tu.cursor, _resolve, skip_files=_skip_frozen)
+    macros = _extract_macros(cursors)
 
     if not with_refs:
         _log.info("  parse=%.1fs symwalk=%.1fs syms=%d macros=%d", _t_parse, _t_symwalk, len(symbols), len(macros))
         result = ExtractionResult(
-            tu=tu if return_tu else None, symbols=symbols, references=[],
+            tu=tu if return_tu else None, cursors=cursors if return_tu else None, symbols=symbols, references=[],
             inheritance=inheritance, macros=macros, overrides=overrides, newly_seen_files=_newly_seen,
             skipped=skipped,
             parse_errors=parse_errors, parse_fatal=parse_fatal, parse_first_error=parse_first_error,
@@ -2870,13 +2783,10 @@ def _extract_all(
         )
         return result
 
-    refs, instances, internal_decls = _build_refs(
-        tu, tu_path_str, _resolve, anon_usr_to_field, _log,
-        skip_files=_skip_frozen,
-    )
+    refs, instances, internal_decls = _build_refs(cursors, tu_path_str)
     from ._slots import collect_slot_facts
 
-    slots = collect_slot_facts(tu, _skip_frozen, _resolve, instances)
+    slots = collect_slot_facts(cursors, instances)
 
     _t_total = _time.monotonic() - _t_start
     _t_refwalk = _t_total - _t_parse - _t_symwalk
@@ -2885,7 +2795,7 @@ def _extract_all(
         _t_parse, _t_symwalk, _t_refwalk, len(symbols), len(refs), len(macros),
     )
     result = ExtractionResult(
-        tu=tu if return_tu else None, symbols=symbols, references=refs,
+        tu=tu if return_tu else None, cursors=cursors if return_tu else None, symbols=symbols, references=refs,
         inheritance=inheritance, macros=macros, overrides=overrides,
         slots=slots, internal_decls=internal_decls, newly_seen_files=_newly_seen,
         skipped=skipped,

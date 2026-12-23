@@ -92,6 +92,7 @@ def test_a_long_list_with_no_class_element_reads_its_fields_a_few_times(tmp_path
     A positional list of N scalars took time in N squared (3000 bytes: 113 s).
     """
     from fw_context_mcp.indexer import symbols
+    from fw_context_mcp.indexer._file_level import FileLevelCursors
     from fw_context_mcp.indexer._slots import collect_slot_facts
 
     src = tmp_path / "big.c"
@@ -111,5 +112,5 @@ def test_a_long_list_with_no_class_element_reads_its_fields_a_few_times(tmp_path
 
     monkeypatch.setattr(symbols, "_positional_struct_fields", counted)
     tu = parse_unit(src, toolchain, ["-std=c11"])
-    collect_slot_facts(tu, None, lambda p: Path(p).resolve())
+    collect_slot_facts(FileLevelCursors(tu, Path.cwd()))
     assert calls["n"] < 10, calls

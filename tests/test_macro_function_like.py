@@ -38,6 +38,7 @@ def _macros(text: str, root: Path, toolchain) -> dict[str, object]:
     """
     import clang.cindex as cx
 
+    from fw_context_mcp.indexer._file_level import FileLevelCursors
     from fw_context_mcp.indexer.symbols import _extract_macros
 
     path = root / "probe.c"
@@ -48,7 +49,7 @@ def _macros(text: str, root: Path, toolchain) -> dict[str, object]:
     # system header as well.  Keep the ones this file defines.
     return {
         m.name: m
-        for m in _extract_macros(tu.cursor, str)
+        for m in _extract_macros(FileLevelCursors(tu, root))
         if Path(m.file).name == "probe.c"
     }
 

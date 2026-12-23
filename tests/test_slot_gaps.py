@@ -447,12 +447,13 @@ void typed_once(cb_t f) { cb_t r = READ_ONCE(g_read); r(8); WRITE_ONCE(g_write, 
 
 def _fact_rows(tmp_path: Path, name: str, source: str, toolchain):
     """The slot facts of one unit, each row as the walk gives it (with its column)."""
+    from fw_context_mcp.indexer._file_level import FileLevelCursors
     from fw_context_mcp.indexer._slots import collect_slot_facts
 
     src = tmp_path / name
     src.write_text(source, encoding="utf-8")
     unit = parse_unit(src, toolchain, ["-std=gnu11"])
-    return base_names(collect_slot_facts(unit, None, lambda p: Path(p).resolve()), src)
+    return base_names(collect_slot_facts(FileLevelCursors(unit, Path.cwd())), src)
 
 
 def test_a_read_of_a_void_pointer_place_gives_each_fact_one_time(tmp_path, toolchain):

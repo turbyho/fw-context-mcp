@@ -198,6 +198,7 @@ void fire(int i, Chain &ch) {
 
 
 def _facts(tmp_path: Path, name: str, code: str, toolchain):
+    from fw_context_mcp.indexer._file_level import FileLevelCursors
     from fw_context_mcp.indexer._slots import collect_slot_facts
 
     src = tmp_path / name
@@ -206,7 +207,7 @@ def _facts(tmp_path: Path, name: str, code: str, toolchain):
     # one byte for each line before it.
     src.write_text(code, encoding="utf-8", newline="\n")
     tu = parse_unit(src, toolchain, ["-std=c++17"] if name.endswith(".cpp") else [])
-    facts = base_names(collect_slot_facts(tu, None, lambda p: Path(p).resolve()), src)
+    facts = base_names(collect_slot_facts(FileLevelCursors(tu, Path.cwd())), src)
     own = str(src)
     return {
         "sources": {(s.function, s.slot, s.line) for s in facts.sources if s.file == own},
@@ -449,6 +450,7 @@ def test_a_cast_of_the_callee_keeps_its_slot(tmp_path: Path, toolchain):
 
 def test_a_jump_to_an_address_is_a_site_with_the_text_of_the_address(tmp_path: Path, toolchain):
     """A bootloader starts the application: the site stays, with where it goes."""
+    from fw_context_mcp.indexer._file_level import FileLevelCursors
     from fw_context_mcp.indexer._slots import collect_slot_facts
 
     src = tmp_path / "boot.c"
@@ -459,7 +461,7 @@ def test_a_jump_to_an_address_is_a_site_with_the_text_of_the_address(tmp_path: P
         "void jump2(void) { ((entry_t)(*(unsigned int *)0x08004004))(); }\n",
         encoding="utf-8",
     )
-    facts = collect_slot_facts(parse_unit(src, toolchain), None, lambda p: Path(p).resolve())
+    facts = collect_slot_facts(FileLevelCursors(parse_unit(src, toolchain), Path.cwd()))
     sites = [(s.kind, s.slot, s.reason, s.line) for s in facts.sites if s.file == str(src)]
     assert sites == [("address", "", "APP_RESET", 3), ("address", "", "(*(unsigned int*)0x08004004)", 4)]
 
