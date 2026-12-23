@@ -72,6 +72,7 @@ from .models import (
     Symbol,
 )
 from .nvic import runtime_vector_reference
+from .skipped_ranges import collect_skipped_lines
 
 if TYPE_CHECKING:
     # `_slots` imports this module: the walk of the slots uses its helpers.
@@ -2632,7 +2633,12 @@ class ExtractionResult:
     # The place of each function with internal linkage that the unit names,
     # by its USR in this language (indexer/_internal_usrs.py).
     internal_decls: dict[str, InternalDecl] = field(default_factory=dict)
+    # The files that the unit claims: each file that the walk read a cursor
+    # of on a line that compiles (see the symbol walk of ``_extract_all``).
     newly_seen_files: set[str] = field(default_factory=set)
+    # The lines that the preprocessor skipped (skipped_ranges), None when the
+    # caller must read them from the parse.
+    skipped: dict[Path, set[int]] | None = None
     # The file key of each place that a USR of the parse holds, as a mark or
     # left out by the merge, and the merge key of each class template whose
     # place it looked for in the build (``_usr.type_decisions``): a change of
@@ -2797,6 +2803,11 @@ def _extract_all(
     # a header with only forward declarations still contributes to the
     # skip set so subsequent TUs can skip its subtree entirely.
     _newly_seen: set[str] = set()
+    # {file: the lines of its macro names}.  The name of a defined macro in an
+    # `#if` gives a cursor, also when the branch does not compile.  A unit
+    # with such cursors only compiles nothing of the file, and a claim then
+    # kept the file from the unit that compiles it: the symbols were missing.
+    macro_lines: dict[str, set[int]] = {}
 
     if _skip_frozen:
         _skipper = _iter_cursor_skip(tu.cursor, _skip_frozen, _resolve)
@@ -2806,7 +2817,11 @@ def _extract_all(
     for cursor in _skipper:
         if cursor.location.file:
             fpath = str(_resolve(str(cursor.location.file.name)))
-            _newly_seen.add(fpath)
+            if fpath not in _newly_seen:
+                if cursor.kind == cx.CursorKind.MACRO_INSTANTIATION:
+                    macro_lines.setdefault(fpath, set()).add(cursor.location.line)
+                else:
+                    _newly_seen.add(fpath)
 
         if cursor.kind == cx.CursorKind.LAMBDA_EXPR:
             _remember_lambda(cursor)
@@ -2820,6 +2835,12 @@ def _extract_all(
         if cursor.kind in VIRTUAL_METHOD_KINDS and cursor.is_virtual_method():
             virtual_methods.append(cursor)
         _process_one_symbol(cursor, symbols, seen_usrs, class_cursors, anon_usr_to_field, _log)
+
+    skipped = collect_skipped_lines(tu)
+    _newly_seen.update(
+        path for path, lines in macro_lines.items()
+        if path not in _newly_seen and not lines <= skipped.get(Path(path), set())
+    )
 
     # Weakness is a fact of the object file: any declaration of the TU,
     # also one in a header that the walk above skipped, can make it.
@@ -2843,6 +2864,7 @@ def _extract_all(
         result = ExtractionResult(
             tu=tu if return_tu else None, symbols=symbols, references=[],
             inheritance=inheritance, macros=macros, overrides=overrides, newly_seen_files=_newly_seen,
+            skipped=skipped,
             parse_errors=parse_errors, parse_fatal=parse_fatal, parse_first_error=parse_first_error,
         missing_includes=missing_includes,
         )
@@ -2866,6 +2888,7 @@ def _extract_all(
         tu=tu if return_tu else None, symbols=symbols, references=refs,
         inheritance=inheritance, macros=macros, overrides=overrides,
         slots=slots, internal_decls=internal_decls, newly_seen_files=_newly_seen,
+        skipped=skipped,
         parse_errors=parse_errors, parse_fatal=parse_fatal, parse_first_error=parse_first_error,
         missing_includes=missing_includes,
     )

@@ -60,6 +60,7 @@ must be cleaned across 8+ tables.  The order is not arbitrary:
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -70,6 +71,8 @@ from ...utils import escape_like as _escape_like
 from ._chunking import chunked
 
 __all__ = [
+    "EMPTY_FILE_HASH",
+    "TEXT_IS_MISSING_SQL",
     "FileHashRecord",
     "delete_orphan_files",
     "delete_symbols_for_file",
@@ -225,6 +228,19 @@ class FileHashRecord(NamedTuple):
 # object because those helpers take the dict positionally through several
 # layers.  The annotation was a statement about the data that was false.
 FileIdLookup = Mapping[str, "tuple[int, float] | FileHashRecord"]
+
+EMPTY_FILE_HASH = hashlib.sha256(b"").hexdigest()
+
+# The condition on a ``files`` row whose text the index does not hold yet.
+#
+# WHY not ``content = ''`` alone: a file of 0 bytes has no text at all, thus
+# its row is complete with an empty content.  With the short condition, one
+# such source file in the project made each index run parse each unit, to
+# fill a text that does not exist.  The hash tells the two apart: only a file
+# of 0 bytes has this one.  A file with bytes and no active line is no case
+# of its own: its text is one newline for each line
+# (``ops._build_filtered_file_content``).
+TEXT_IS_MISSING_SQL = f"content = '' AND source_hash != '{EMPTY_FILE_HASH}'"
 
 
 def get_file_hashes(conn: sqlite3.Connection, config_hash: str) -> dict[str, FileHashRecord]:

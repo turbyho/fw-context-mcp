@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from fw_context_mcp.indexer.symbols import ExtractionResult
 
 from fw_context_mcp.indexer.db import (
+    TEXT_IS_MISSING_SQL,
     delete_slot_facts_of_unit,
     get_file_mtimes,
     insert_inheritance_batch,
@@ -78,6 +79,7 @@ from fw_context_mcp.indexer.db import (
     insert_symbols_batch,
     insert_type_places,
     link_ref_producers,
+    owned_by_another_file,
     record_claims,
     release_ref_producer,
     replace_file_data,
@@ -362,7 +364,7 @@ def _build_filtered_file_content(
     # here because it's DDL that auto-commits in SQLite, which breaks
     # any transaction the caller may be holding.
     remaining = conn.execute(
-        "SELECT COUNT(*) FROM files WHERE config_hash=? AND content=''",
+        f"SELECT COUNT(*) FROM files WHERE config_hash=? AND {TEXT_IS_MISSING_SQL}",
         (config_hash,),
     ).fetchone()[0]
 
@@ -432,7 +434,14 @@ def _build_filtered_file_content(
     # file read — the hashes arrived with header_files above, which this
     # function computed for the manifest either way.
     changed_headers = _changed_header_rows(conn, config_hash, project_root, header_files)
-    if remaining == 0 and not refresh_paths and not changed_headers:
+    # A header without an owner gets its text from the first unit that compiles
+    # a line of it (a comment), also when that unit owns nothing.  Such a
+    # header mostly has no row, thus *remaining* does not count it.  Without
+    # this test, the text depended on the files that the reader owns.
+    if (
+        remaining == 0 and not refresh_paths and not changed_headers
+        and _all_have_text(conn, config_hash, project_root, header_files)
+    ):
         return 0, headers
     # A changed header sends this parse down the full path even when every
     # file already has content.  The blank-out pass at the end needs to know
@@ -581,12 +590,17 @@ def _build_filtered_file_content(
         active_lines = (cursor_lines | _token_lines_of_file(tu, handle, len(data))) - skipped.get(
             resolved, frozenset()
         )
-        if not active_lines:
+        # A header without an active line gets no row here (see
+        # _blank_out_inactive_files for one that has a row).  The source file
+        # of the unit always gets its text, also when no line of it is
+        # active: all of it in an `#if` that the build does not take, only
+        # white space, or 0 bytes.  Before, the loop left it out.  The row
+        # then kept the text from before the edit, and read_file and
+        # search_content gave code that the build does not compile.  In a new
+        # index the unit had no row, thus each run parsed it again.
+        if not active_lines and resolved != unit_file:
             continue
         original = decode_lines(data)
-
-        if not original:
-            continue
 
         # Replace inactive lines with \n to keep the line numbers.
         #
@@ -664,6 +678,24 @@ def _build_filtered_file_content(
     if filled:
         log.info("content fill: %d files from TU %s in %.1fs", filled, unit.file.name, _time.monotonic() - _t0)
     return filled, headers
+
+
+def _all_have_text(
+    conn, config_hash: str, project_root: Path, header_files: list[tuple[str, str]],
+) -> bool:
+    """Tell if the index holds a text for each header of *header_files*, the headers of one parse.
+
+    A header of 0 bytes, or one that no unit compiles a line of, never has
+    one.  Then the content pass runs, which costs one walk of the unit.  Only
+    a unit that owns nothing gets here, not even its source file.
+    """
+    return all(
+        (row := conn.execute(
+            "SELECT content != '' FROM files WHERE config_hash=? AND path=?",
+            (config_hash, _normalize_file_path(path, project_root)),
+        ).fetchone()) is not None and row[0]
+        for path, _ in header_files
+    )
 
 
 def _changed_header_rows(
@@ -1326,7 +1358,7 @@ def store_symbols_for_unit(
     # and the branch above ask for the TU.  reindex_file did not, until the
     # hashes below needed it, and its bodies kept every branch.  The fallback
     # stays silent rather than stop the run.
-    skipped = collect_skipped_lines(tu) if tu is not None else {}
+    skipped = result.skipped if result.skipped is not None else collect_skipped_lines(tu) if tu is not None else {}
     # The hash of the text that this parse read, for each file of the TU.
     # Every row below takes its hash from here, and none from the disk: a
     # file saved after the parse must not give its new hash to the symbols
@@ -1352,7 +1384,8 @@ def store_symbols_for_unit(
     # rows then lose the ON CONFLICT(config_hash, usr) race in
     # insert_symbols_batch — a header definition would keep its first-index
     # line numbers forever and a deleted declaration would never disappear.
-    owned_paths = {_normalize_file_path(p, project_root) for p in newly_seen}
+    claimed_paths = {_normalize_file_path(p, project_root) for p in newly_seen}
+    owned_paths = set(claimed_paths)
     # The source file too, also when the parse found no cursor in it (an
     # emptied file must lose its rows).  But not when an earlier listing of
     # this run claimed it: compile_commands.json can list one file two times
@@ -1360,8 +1393,23 @@ def store_symbols_for_unit(
     # store deleted the rows that the first listing had just written.  A
     # full run did not show it, because the files of an empty database have
     # no id to delete by (*known* is read at the start of the run).
+    #
+    # And not when another source file includes this one and owns its rows:
+    # this unit compiles nothing of the file, and the other one can stay
+    # unchanged in this run, thus nobody would write the rows again.  A file
+    # that this parse claims is not such a file: this unit takes it.
+    owned_elsewhere = normalized_tu_path not in claimed_paths and owned_by_another_file(
+        conn, config_hash, normalized_tu_path,
+    )
     if not skip_files or file_path not in skip_files:
-        owned_paths.add(normalized_tu_path)
+        if not owned_elsewhere:
+            owned_paths.add(normalized_tu_path)
+        else:
+            # The rows below are the ones of this unit, and not of its file.
+            conn.execute(
+                "DELETE FROM internal_decls WHERE config_hash = ? AND from_file = ?",
+                (config_hash, normalized_tu_path),
+            )
 
     # ── Delete the old symbols ──
     _delete_old_for_tu(conn, config_hash, normalized_tu_path, known, syms, owned_paths=owned_paths)
@@ -1370,8 +1418,15 @@ def store_symbols_for_unit(
     # the two agree also after a run that stopped.  The next incremental run
     # gives these files to this listing again when it does not parse it (see
     # db/_owners.py).  A caller that does not name the listing records nothing.
+    #
+    # Only the files that the loop of the run keeps from the later listings.
+    # A source file without a cursor was recorded too.  An incremental run then kept it from a later unit that
+    # includes the file and compiles its code, and the symbols were missing.
     if listing is not None:
-        record_claims(conn, config_hash, listing, owned_paths, unit.language)
+        record_claims(
+            conn, config_hash, listing, claimed_paths, unit.language,
+            read={canonical_key(path, project_root) for path in file_hashes},
+        )
         # The files of the places that the rows below hold, and the
         # templates whose place they took from the build: a change of the
         # decisions of the build parses again only the listings whose rows
@@ -1393,8 +1448,14 @@ def store_symbols_for_unit(
     # (source_hash, flags_hash), and the row stores them.  Without hashes
     # (reindex_file path), we still compute source_hash — see the else
     # branch for why it cannot be left out.
+    #
+    # A row that another file owns keeps its hash: its text and its symbols
+    # are the ones of the last parse of the owner.  The new hash beside them
+    # said that they are current.
     if hashes is not None:
         source_hash, flags_hash = hashes
+        if owned_elsewhere:
+            source_hash = ""
         tu_file_id = upsert_file(
             conn, config_hash, normalized_tu_path, unit.language,
             mtime=current_mtime, source_hash=source_hash, flags_hash=flags_hash,
@@ -1418,7 +1479,7 @@ def store_symbols_for_unit(
         tu_file_id = upsert_file(
             conn, config_hash, normalized_tu_path, unit.language,
             mtime=current_mtime,
-            source_hash=file_hashes.get(unit.file.resolve(), ""),
+            source_hash="" if owned_elsewhere else file_hashes.get(unit.file.resolve(), ""),
         )
 
     # The row of the main file holds the diagnostics of the parse of its

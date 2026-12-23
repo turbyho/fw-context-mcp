@@ -56,15 +56,27 @@ the claims and the rows always agree, also after a run that stopped.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from functools import cached_property
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ...path_key import key_path
+from ...utils import CPP_EXTENSIONS
 
 UnitKey = tuple[str, str]
 """``(normalized path, flags_hash)`` of one listing of compile_commands.json."""
+
+# What the store of a unit recorded, in ``owner_units.shadows``:
+#
+# 1. Each symbol that got no row (``_shadows.py``), in the transaction of the
+#    rows of the unit.
+# 2. Also: the claims hold only files of which the unit compiles a line.
+#    Before, a unit claimed its source file in each case, and a header when it
+#    read only the name of a macro in an ``#if`` whose lines are all inactive.
+#
+# A unit with an older version is parsed again (``Ownership.complete``).
+_RECORD_VERSION = 2
 
 _TABLES = (
     """CREATE TABLE IF NOT EXISTS header_owners (
@@ -109,7 +121,8 @@ class Ownership:
     and not in *owned*.
 
     *complete* holds each recorded unit whose store also recorded the
-    symbols that lost their row (``_shadows.py``).  It is empty when an older
+    symbols that lost their row (``_shadows.py``) and only files that it
+    compiles (``_RECORD_VERSION``).  It is empty when an older
     version stored one unit of the build: that store can have replaced a row
     of each other unit without a record.  The run parses each unit that is
     not in it.
@@ -253,7 +266,9 @@ def load_ownership(conn: sqlite3.Connection, config_hash: str) -> Ownership:
             "SELECT owner_path, owner_flags_hash, shadows FROM owner_units WHERE config_hash = ?", (config_hash,),
         )
     } if "shadows" in columns else {}
-    complete = frozenset() if None in shadows.values() else frozenset(unit for unit, done in shadows.items() if done)
+    complete = frozenset() if None in shadows.values() else frozenset(
+        unit for unit, version in shadows.items() if version >= _RECORD_VERSION
+    )
     owned: dict[UnitKey, set[str]] = {}
     for row in conn.execute(
         "SELECT path, owner_path, owner_flags_hash FROM header_owners WHERE config_hash = ?",
@@ -271,6 +286,7 @@ def load_ownership(conn: sqlite3.Connection, config_hash: str) -> Ownership:
 
 def record_claims(
     conn: sqlite3.Connection, config_hash: str, unit: UnitKey, paths: Iterable[str], language: str,
+    read: Collection[str] = (),
 ) -> None:
     """Record that *unit*, a unit of *language*, claimed *paths* in this run, and nothing else.
 
@@ -278,9 +294,24 @@ def record_claims(
     does not claim now has no owner until a later unit claims it.  A file
     that another unit owned before moves to *unit* (``INSERT OR REPLACE``):
     the run gave it to *unit*, thus the earlier owner lost it.
+
+    The text of a file that *unit* loses gets the mark of
+    :func:`mark_texts_without_owner` here, in the same transaction.  A run
+    that stopped between the two left the text of the lost owner without a
+    mark, and the next run finds nothing that names the file: *unit* owns it
+    no longer, and its new manifest entry does not name it.  *read* holds the
+    files that this parse of *unit* read: they get no mark here.  The content
+    pass compares their stored hash with the text now, and the run marks
+    them after the store, before the manifest entry is written.
     """
     ensure_owner_tables(conn)
     owner_path, owner_flags_hash = unit
+    owned_before = [
+        row[0] for row in conn.execute(
+            "SELECT path FROM header_owners WHERE config_hash = ? AND owner_path = ? AND owner_flags_hash = ?",
+            (config_hash, owner_path, owner_flags_hash),
+        )
+    ]
     conn.execute(
         "DELETE FROM header_owners WHERE config_hash = ? AND owner_path = ? AND owner_flags_hash = ?",
         (config_hash, owner_path, owner_flags_hash),
@@ -290,13 +321,36 @@ def record_claims(
         "VALUES (?, ?, ?, ?)",
         [(config_hash, path, owner_path, owner_flags_hash) for path in paths],
     )
+    mark_texts_without_owner(conn, config_hash, [path for path in owned_before if path not in read])
     conn.execute(
-        # shadows = 1: the store of the unit, in the same transaction, records
-        # each symbol that gets no row (_shadows.py).
         "INSERT OR REPLACE INTO owner_units (config_hash, owner_path, owner_flags_hash, language, shadows) "
-        "VALUES (?, ?, ?, ?, 1)",
-        (config_hash, owner_path, owner_flags_hash, language),
+        "VALUES (?, ?, ?, ?, ?)",
+        (config_hash, owner_path, owner_flags_hash, language, _RECORD_VERSION),
     )
+
+
+def add_claims(conn: sqlite3.Connection, config_hash: str, unit: UnitKey, paths: Iterable[str]) -> None:
+    """Record that *unit* also keeps *paths*, next to the claims of :func:`record_claims`."""
+    conn.executemany(
+        "INSERT OR REPLACE INTO header_owners (config_hash, path, owner_path, owner_flags_hash) VALUES (?, ?, ?, ?)",
+        [(config_hash, path, *unit) for path in paths],
+    )
+
+
+def owned_by_another_file(conn: sqlite3.Connection, config_hash: str, path: str) -> bool:
+    """Tell if a unit of another source file owns *path*, a source file of the build.
+
+    A source file can be included by another unit that compiles code of it,
+    while its own unit compiles none (all of it in an ``#ifdef``).  The rows
+    of the file, its text and its hash then come from the other unit, and the
+    store of its own unit must not change them.
+    """
+    if not _tables_exist(conn):
+        return False
+    return conn.execute(
+        "SELECT 1 FROM header_owners WHERE config_hash = ? AND path = ? AND owner_path != path",
+        (config_hash, path),
+    ).fetchone() is not None
 
 
 def forget_unit(conn: sqlite3.Connection, config_hash: str, unit: UnitKey) -> None:
@@ -361,6 +415,12 @@ _WITHOUT_OWNER = """
                 WHERE o.config_hash = files.config_hash AND o.path = files.path)"""
 
 
+# The owner is a listing of another source file, and not of the file itself.
+_OWNED_BY_ANOTHER_FILE = """
+    EXISTS (SELECT 1 FROM header_owners o
+            WHERE o.config_hash = files.config_hash AND o.path = files.path AND o.owner_path != o.path)"""
+
+
 def mark_texts_without_owner(conn: sqlite3.Connection, config_hash: str, paths: Iterable[str]) -> None:
     """Mark the stored text of each file of *paths* that has no owner: its hash goes.
 
@@ -374,7 +434,7 @@ def mark_texts_without_owner(conn: sqlite3.Connection, config_hash: str, paths: 
     WHY the hash: a row with a text and without a hash says that the text is
     not proved, and the mark is in the transaction of the caller.  Thus a run
     that stops leaves it, and the next run finds it
-    (:func:`texts_without_owner`).
+    (:func:`texts_to_settle`).
 
     *paths* must hold the files that the unit owned, and not only the files
     that its manifest entry names: ``reindex_file`` and a checkpoint of a
@@ -387,11 +447,57 @@ def mark_texts_without_owner(conn: sqlite3.Connection, config_hash: str, paths: 
     )
 
 
-def texts_without_owner(conn: sqlite3.Connection, config_hash: str) -> set[str]:
+def renew_unit_row(
+    conn: sqlite3.Connection, file_id: int, mtime: float, source_hash: str, flags_hash: str,
+) -> None:
+    """Write the time and the hashes of an unchanged unit into its row, but keep a hash that tells something.
+
+    A file that another file owns keeps the hash of the text that its owner
+    read: when the parse of the owner failed, that is not the text now.
+
+    The mark of :func:`mark_texts_without_owner` is an empty hash.  A run
+    that stopped can leave it, and the unit reads as unchanged in the next
+    run.  A hash written over the mark said that the text is proved, and the
+    text of an earlier owner stayed for good.  ``runner._settle_texts``
+    writes the hash together with the right text.
+    """
+    ensure_owner_tables(conn)
+    conn.execute(
+        f"""UPDATE files SET mtime = ?, flags_hash = ?,
+            source_hash = CASE
+                WHEN {_OWNED_BY_ANOTHER_FILE} THEN source_hash
+                WHEN source_hash = '' AND content != '' AND {_WITHOUT_OWNER} THEN ''
+                ELSE ? END
+            WHERE id = ?""",
+        (mtime, flags_hash, source_hash, file_id),
+    )
+
+
+def rows_of_former_sources(conn: sqlite3.Connection, config_hash: str, paths: Iterable[str]) -> None:
+    """Make the row of each of *paths*, a source file that left the build, the row of a header.
+
+    A unit can still include the file, thus the row can stay.  It then held
+    the flags hash, the language and the parse errors of a unit that is no
+    longer there, and ``get_project_status`` counted those errors.  A file of
+    0 bytes loses its row: a source of 0 bytes has one, a header has none.
+
+    The text gets the mark of :func:`mark_texts_without_owner`, also when
+    another unit owns the file: it can be the text of the unit that left.
+    """
+    left = list(paths)
+    conn.executemany(
+        "UPDATE files SET flags_hash = '', parse_errors = 0, parse_fatal = 0, parse_first_error = '', source_hash = '', "
+        "language = ? WHERE config_hash = ? AND path = ?",
+        [("cpp" if PurePosixPath(path).suffix in CPP_EXTENSIONS else "c", config_hash, path) for path in left],
+    )
+    drop_rows_without_text(conn, config_hash, left)
+
+
+def texts_to_settle(conn: sqlite3.Connection, config_hash: str) -> set[str]:
     """Return the path of each file with the mark of :func:`mark_texts_without_owner` that still has no owner.
 
-    Also a file without a text: a run that stopped in
-    ``runner._settle_texts_without_owner`` leaves one.
+    A unit that takes a marked file writes the text and the hash, thus the
+    text of a file with an owner is not for ``runner._settle_texts``.
     """
     if not _tables_exist(conn):
         return set()

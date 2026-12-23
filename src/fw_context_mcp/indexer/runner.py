@@ -61,6 +61,7 @@ from .compile_commands import parse as parse_compile_commands
 from .compile_commands import validate_include_files
 from .config_hash import DEFAULT_TRANSIENT_DEFINES
 from .db import (
+    TEXT_IS_MISSING_SQL,
     Ownership,
     UnitKey,
     UnitPlaces,
@@ -90,13 +91,14 @@ from .db import (
     release_ref_producer,
     renew_embeddings,
     replace_file_data,
+    rows_of_former_sources,
     settle_stale_files,
     skip_form,
     slot_unit_key,
     start_record,
     store_merged_types,
     store_template_places,
-    texts_without_owner,
+    texts_to_settle,
     transaction,
     unclaimed,
     upsert_build_config,
@@ -334,8 +336,16 @@ def _settle_left(
             # The slot facts of the template instances of this listing.
             delete_slot_facts_of_unit(conn, config_hash, slot_unit_key(unit_key))
             mark_texts_without_owner(
-                conn, config_hash, ownership.files_of(unit_key).union(left_reads.get(unit_key[0], ())),
+                conn, config_hash,
+                # The source file too: another listing of it or a unit that
+                # includes it now gives the text.
+                ownership.files_of(unit_key).union(left_reads.get(unit_key[0], ()), (unit_key[0],)),
             )
+        # In this transaction: after it, nothing tells that the file was a
+        # source.
+        rows_of_former_sources(
+            conn, config_hash, {unit_key[0] for unit_key in left} - {decision.key[0] for decision in decisions},
+        )
     paths = unclaimed(
         (path for unit_key in left for path in ownership.files_of(unit_key)), skip_files, project_root,
     )
@@ -997,7 +1007,7 @@ def _settle_odr_merge(
     return len(stored_paths)
 
 
-def _settle_texts_without_owner(
+def _settle_texts(
     conn: sqlite3.Connection,
     config_hash: str,
     units: list,
@@ -1007,7 +1017,14 @@ def _settle_texts_without_owner(
     project_root: Path,
     db_dir: Path,
 ) -> None:
-    """Give each marked file without an owner the text that a full run gives it.
+    """Give each marked file the text that a full run gives it (``db.texts_to_settle``).
+
+    A marked file has no owner.
+
+    A source file of the build gets the text of its own unit: in a full run,
+    the store of that unit writes it, also over the text of a unit that
+    includes the file.  All other files are headers, for the rest of this
+    description.
 
     In a full run, the first unit that compiles a line of such a file writes
     its text.  An incremental run does not parse that unit when it did not
@@ -1018,11 +1035,14 @@ def _settle_texts_without_owner(
 
     The units come from this run (*tu_headers*), and from the manifest for a
     unit that the run did not parse.  A marked file that no unit includes
-    stays as it is: it left the build, and ``coverage_purge`` removes it.
+    stays as it is: it left the build, and ``coverage_purge`` removes it.  So
+    does a file with a reader whose parse failed: that reader can be the one
+    that gives the text, and the mark stays for the next run.
 
     Each unit has a transaction of its own, thus the write lock is held for
     one parse, as in ``_handle_unchanged``.  A run that stops between two of
-    them leaves the files without a hash, and the next run starts again.
+    them leaves the mark and the old text of the other files, and the next
+    run starts again with those.
 
     The cost: real projects have one or two files without an owner (measured,
     13 projects), and mostly the first reader gives the text, thus a run that
@@ -1030,42 +1050,66 @@ def _settle_texts_without_owner(
     are all in an ``#if`` that no unit takes any more costs a parse of each
     of its readers, one time.
     """
-    marked = texts_without_owner(conn, config_hash)
+    marked = texts_to_settle(conn, config_hash)
     if not marked:
         return
+    ownership = load_ownership(conn, config_hash)
+
+    def write_texts(index: int, paths: set[str]) -> tuple[int, bool]:
+        """Run the content pass of the listing at *index* for *paths*.
+
+        Returns the count of the stored texts, and False when the parse
+        failed: the pass then names no header.
+        """
+        unit, decision = units[index], decisions[index]
+        skip = skip_form(files_claimed_before(ownership, decision.key, unit.language), project_root)
+        filled, headers = _build_filtered_file_content(
+            conn, unit, config_hash, project_root, build_dir_patterns=build_dir_patterns,
+            skip_files=frozenset(skip) or None, refresh_paths=paths,
+        )
+        return filled, bool(headers)
+
+    # The last listing of each source file: its store comes last in a full run.
+    own_unit = {decision.key[0]: index for index, decision in enumerate(decisions)}
+    for path in sorted(marked & own_unit.keys()):
+        index = own_unit[path]
+        with write_lock(db_dir, timeout=120.0), transaction(conn, checkpoint=False):
+            # No text when the parse failed: the mark stays for the next run.
+            # The hash is the one of the decision, as for each unit: a file
+            # saved after it must read as a change.  The language too: the
+            # store of the lost owner wrote the one of the file name, and the
+            # flags of the own unit can name another (`-x c++`).
+            if write_texts(index, {path})[0]:
+                conn.execute(
+                    "UPDATE files SET source_hash = ?, flags_hash = ?, language = ? WHERE config_hash = ? AND path = ?",
+                    (*decisions[index].hashes, units[index].language, config_hash, path),
+                )
+
     reads = [
         {header["path"] for header in tu_headers[index]} if index in tu_headers else decision.includes
         for index, decision in enumerate(decisions)
     ]
-    waiting = marked & frozenset().union(*reads)
+    waiting = (marked - own_unit.keys()) & frozenset().union(*reads)
     if not waiting:
         return
-    ownership = load_ownership(conn, config_hash)
-    log.info("%d file(s) without an owner get the text of their first reader", len(waiting))
+    log.info("%d file(s) get the text of the first unit that compiles a line of them", len(waiting))
+    for index, read in enumerate(reads):
+        # The passes before this one gave some of the texts.
+        paths = waiting & read & texts_to_settle(conn, config_hash)
+        if not paths:
+            continue
+        with write_lock(db_dir, timeout=120.0), transaction(conn, checkpoint=False):
+            _, parsed = write_texts(index, paths)
+        if not parsed:
+            # No later reader may give the text in place of this one.
+            waiting -= paths
+    without_text = waiting & texts_to_settle(conn, config_hash)
     with write_lock(db_dir, timeout=120.0), transaction(conn):
         conn.executemany(
             "UPDATE files SET content = '' WHERE config_hash = ? AND path = ?",
-            [(config_hash, path) for path in waiting],
+            [(config_hash, path) for path in without_text],
         )
-    for unit, decision, read in zip(units, decisions, reads, strict=True):
-        if not waiting:
-            return
-        if waiting.isdisjoint(read):
-            continue
-        skip = skip_form(files_claimed_before(ownership, decision.key, unit.language), project_root)
-        with write_lock(db_dir, timeout=120.0), transaction(conn, checkpoint=False):
-            _build_filtered_file_content(
-                conn, unit, config_hash, project_root, build_dir_patterns=build_dir_patterns,
-                skip_files=frozenset(skip) or None,
-            )
-        waiting = {
-            path for path in waiting
-            if not conn.execute(
-                "SELECT content FROM files WHERE config_hash = ? AND path = ?", (config_hash, path),
-            ).fetchone()[0]
-        }
-    with write_lock(db_dir, timeout=120.0), transaction(conn):
-        drop_rows_without_text(conn, config_hash, waiting)
+        drop_rows_without_text(conn, config_hash, without_text)
 
 
 def _store_linker_scripts(
@@ -1625,7 +1669,7 @@ def run(
     # forever on any C++ project and the pass would never be skipped.
     content_backfill_needed = (
         conn.execute(
-            "SELECT 1 FROM files WHERE config_hash = ? AND content = '' "
+            f"SELECT 1 FROM files WHERE config_hash = ? AND {TEXT_IS_MISSING_SQL} "
             f"AND NOT {ABSOLUTE_KEY_SQL} LIMIT 1",
             (config_hash,),
         ).fetchone()
@@ -1700,6 +1744,9 @@ def run(
             left_at.setdefault(position, []).append(unit_key)
         log.info("%d listing(s) left the build; their files go to the next includer", len(left))
 
+    # The source files of the build, as index keys (see the marks of the texts
+    # in the loop below).
+    source_files = frozenset(decision.key[0] for decision in decisions)
     left_reads = {
         path: {header for entry in (manifest_lookup or {}).get(path, ()) for header in entry.get("headers") or ()}
         for path, _ in left
@@ -1912,9 +1959,14 @@ def run(
             # Before the checkpoint: a stop after it leaves the unit as
             # current, and then only this mark tells the next run.  The rows
             # of this run are right: the units that write them come in order.
-            read = decision.includes.union(
-                ownership.files_of(decision.key), (header["path"] for header in tu_headers.get(i, ())),
-            )
+            #
+            # A source file of the build has the text of its own unit, thus a
+            # change of another unit that includes it changes nothing, except
+            # when that unit was the owner.  The own source file has no mark:
+            # this parse wrote its text, or another file owns it.
+            read = (
+                decision.includes.union(header["path"] for header in tu_headers.get(i, ())) - source_files
+            ).union(ownership.files_of(decision.key)) - {decision.key[0]}
             with write_lock(db_path.parent, timeout=120.0), transaction(conn, checkpoint=False):
                 mark_texts_without_owner(conn, config_hash, read & existing_files.keys())
 
@@ -1970,7 +2022,7 @@ def run(
         index_refs=index_refs, vendor_patterns=vendor_patterns, project_patterns=project_patterns_list,
         build_dir_patterns=build_dir_patterns,
     )
-    _settle_texts_without_owner(
+    _settle_texts(
         conn, config_hash, units, decisions, tu_headers, build_dir_patterns, project_root, db_path.parent,
     )
     # A unit that stays pending holds rows that do not follow the decisions,

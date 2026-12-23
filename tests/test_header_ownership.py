@@ -567,3 +567,44 @@ def test_a_header_that_becomes_empty_has_no_row(header_for_cpp: Path):
     assert _index(proj).returncode == 0
     assert "src/only.h" not in _content_snapshot(_db_path_for_project(proj))
     _assert_equals_rebuild(proj)
+
+
+def test_reindex_file_of_a_source_that_has_no_cursor_now(header_for_cpp: Path):
+    """The next index run gives the source file to the unit that includes it and compiles its code."""
+    proj = header_for_cpp
+    src = proj / "src"
+    guarded = "#ifdef SELECT\nint selected(void) { return 1; }\n#endif\n"
+    _edit(src / "b.c", "int b_entry(void) { return 1; }\n" + guarded)
+    _edit(src / "c.c", '#define SELECT\n#include "b.c"\nint c_entry(void) { return 1; }\n')
+    assert _index(proj).returncode == 0
+    assert "selected" not in _names(_db_path_for_project(proj))
+
+    _edit(src / "b.c", guarded)
+    _reindex_file(proj, "src/b.c")
+    assert _index(proj).returncode == 0
+    assert "selected" in _names(_db_path_for_project(proj))
+    _assert_equals_rebuild(proj)
+
+
+def test_reindex_file_of_a_source_that_lost_its_cursors_without_a_change(header_for_cpp: Path, toolchain: Toolchain):
+    """A forced header takes the code of ``b.c`` away; the next index run gives the file to ``c.c``.
+
+    The text of ``b.c`` does not change, thus only the claim of its unit
+    tells the run that another unit must get the file.
+    """
+    proj = header_for_cpp
+    src = proj / "src"
+    _write_file(src / "forced.h", "#define B_CODE 1\n")
+    _edit(src / "b.c", "#if B_CODE\nint b_code(void) { return 1; }\n#endif\n")
+    _edit(src / "c.c", '#define B_CODE 2\n#include "b.c"\nint c_entry(void) { return 1; }\n')
+    write_compile_commands(proj / "compile_commands.json", [
+        {"directory": str(src), "file": name, "arguments": toolchain.arguments(name, *flags)}
+        for name, flags in (("m.cpp", ()), ("b.c", ("-include", "forced.h")), ("c.c", ()))
+    ])
+    assert _index(proj).returncode == 0
+    # The unit keeps the claim of the header, thus it loses only its source.
+    _edit(src / "forced.h", "#define OTHER 1\n")
+    _reindex_file(proj, "src/b.c")
+    assert _index(proj).returncode == 0
+    assert "b_code" in _names(_db_path_for_project(proj))
+    _assert_equals_rebuild(proj)

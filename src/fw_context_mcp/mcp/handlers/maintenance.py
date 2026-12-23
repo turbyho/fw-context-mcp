@@ -2626,12 +2626,12 @@ def _reindex_parse_and_store(
     from ...indexer._unit_processor import TranslationUnitLoadError
     from ...indexer.compile_commands import CompilationUnit as TU
     from ...indexer.db import (
+        add_claims,
         claim_order,
         files_claimed_before,
         load_type_places,
         load_unit_places,
         number_listings,
-        record_claims,
         skip_form,
         unclaimed,
     )
@@ -2765,18 +2765,17 @@ def _reindex_parse_and_store(
                     # listing, thus the listing keeps the file and its
                     # rows, and the next index run parses it again and
                     # gives the file away (runner._settle_claims).
-                    # The same set as owned_paths of the store: the source
-                    # file only when no earlier listing claimed it.
+                    # The same set as claimed_paths of the store.  It does
+                    # not hold a source file without a cursor: another unit
+                    # can include that file and compile its code.
                     claimed = {
                         _normalize_file_path(path, root) for path in parsed.newly_seen_files or ()
                     }
-                    if not skip or str(unit.file.resolve()) not in skip:
-                        claimed.add(key[0])
                     # A file in the skip set has an earlier owner: a
                     # listing before this one, or one parsed in this call.
                     kept = unclaimed(ownership.files_of(key) - claimed, skip or frozenset(), root)
                     if kept:
-                        record_claims(conn, config_hash, key, claimed | kept, unit.language)
+                        add_claims(conn, config_hash, key, kept)
                         keeps_lost_files.add(index)
                 unit_headers.append(headers)
 

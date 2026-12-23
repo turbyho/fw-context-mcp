@@ -67,6 +67,7 @@ from .db import (
     UnitKey,
     listing_key,
     open_db,
+    renew_unit_row,
     transaction,
     write_lock,
 )
@@ -543,10 +544,7 @@ def _handle_unchanged(
             # the staleness checks of mcp/shared/stale.py read source_hash.
             # The time is the one of the decision, read with the hash.
             source_hash, flags_hash = hashes
-            conn.execute(
-                "UPDATE files SET mtime=?, source_hash=?, flags_hash=? WHERE id=?",
-                (mtime, source_hash, flags_hash, file_id),
-            )
+            renew_unit_row(conn, file_id, mtime, source_hash, flags_hash)
             if not skip_header_pass:
                 # Fill ifdef-filtered file content via tokenization
                 fc, hdrs = _build_filtered_file_content(

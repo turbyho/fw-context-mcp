@@ -29,7 +29,7 @@ _STEPS = 5
 
 #: After a change of ``_random_project.py`` a seed gives another project:
 #: then select the seeds again.  The second row fails when a header without
-#: an owner keeps its text (``runner._settle_texts_without_owner`` without
+#: an owner keeps its text (``runner._settle_texts`` without
 #: effect), and the third row when a symbol that lost its row does not come
 #: back (``runner._settle_shadowed_symbols`` without effect).
 _SEEDS = (
