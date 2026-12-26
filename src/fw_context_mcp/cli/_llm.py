@@ -35,13 +35,16 @@ def _project_and_config(args: argparse.Namespace):
         ConfigError: a config file cannot be used.
     """
     from ..config import load
+    from ..config.settings import holds_global_config
     from ..utils import resolve_project_root
 
     try:
         root: Path | None = resolve_project_root(getattr(args, "project", None))
     except OSError:
         root = None
-    if root is not None and not (root / ".fw-context").is_dir():
+    if root is not None and (not (root / ".fw-context").is_dir() or holds_global_config(root)):
+        # In the home directory, .fw-context is the global directory: a
+        # choice "for this project" would go into a file that no project reads.
         root = None
     return root, load(root)
 

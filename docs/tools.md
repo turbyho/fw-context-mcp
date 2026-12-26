@@ -3298,7 +3298,7 @@ are in `builds`. `reference_count`, `analysis`, `description`, and
 | ``"reindexing"`` | Background reindex in progress or scheduled, or the next index run builds a new source file without a command | Queries work — read `reindex_state` of the build before you continue |
 | ``"reindex_needed"`` | A structural cause — see `reindex_reasons` below | Queries still work, but read `reindex_reasons` for the command |
 | ``"no_index"`` | Initialized, but `index.db` does not exist | Run ``fw-context index`` |
-| ``"not_initialized"`` | ``fw-context init`` was not run | Run ``fw-context init`` |
+| ``"not_initialized"`` | ``fw-context init`` was not run, or the directory is the home directory, which is no project | Run ``fw-context init`` in the project. For the home directory, name a project (`index_message` tells which case it is) |
 | ``"config_error"`` | A config file cannot be read, is not UTF-8 or not valid TOML, a section is not a table, a key that selects the data or where data goes has a value of the wrong type, or a URL is not valid. `config_file` names it | Tell the operator the file and the problem. Do not run ``fw-context init`` or ``fw-context index``: they cannot repair the file. When the message names ``fw-context doctor --fix --only config``, that command removes each value that cannot be used. Run it, or correct the file, only with the approval of the operator |
 
 A project of several builds gets the worst status of its builds:

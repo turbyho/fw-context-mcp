@@ -688,7 +688,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     registration — project ID, config, deps, build, and checklist still run.
     """
     from ..config import load as load_project_config
-    from ..config.settings import _write_project_id
+    from ..config.settings import _write_project_id, holds_global_config, no_project_message
     from ..config.settings import generate_project_id as _gen_pid
     from ..utils import resolve_project_root
     from ._mcp import _resolve_mcp_bin
@@ -700,6 +700,10 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     mcp_bin = _resolve_mcp_bin()
     project_root = resolve_project_root(args.project)
+    if holds_global_config(project_root):
+        # Before the first write: the project ID would go into the global config.
+        print(f"[error] {no_project_message(project_root)}", file=sys.stderr)
+        return 1
 
     # ── 1. Dependency audit + auto-fix (MUST precede any config write) ──
     # Project-ID generation writes config via tomli-w (set_key) — on a clean

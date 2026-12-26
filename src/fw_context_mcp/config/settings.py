@@ -93,6 +93,7 @@ class ProjectNotInitializedError(RuntimeError):
     def __init__(self, root: Path) -> None:
         self.root = root
         super().__init__(
+            no_project_message(root) if holds_global_config(root) else
             f"Project at {root} is not initialized.\n"
             "Run 'fw-context init' in the project root to generate a project ID."
         )
@@ -2026,19 +2027,44 @@ _config_cache: OrderedDict[tuple, tuple[tuple[float | None, ...], Config]] = Ord
 _CONFIG_CACHE_MAX = 50
 
 
+def holds_global_config(root: Path) -> bool:
+    """Tell if the ``.fw-context`` of *root* is the global directory of fw-context, thus if *root* is the home directory.
+
+    Such a directory is no project: its ``config.toml`` is the
+    global config, and a ``[project] id`` there applies to each project
+    that has no ID of its own.
+
+    WHY two comparisons: the global config is not there before the first
+    use, and ``_is_the_same_file`` needs the two files.  The real paths are
+    compared, because a home directory can be a link.
+    """
+    path = root / _PROJECT_CONFIG_DIR / _PROJECT_CONFIG_NAME
+    return (os.path.realpath(path) == os.path.realpath(_GLOBAL_CONFIG_PATH)
+            or _is_the_same_file(path, _GLOBAL_CONFIG_PATH))
+
+
+def no_project_message(root: Path) -> str:
+    """Return the text for a command that needs a project, when *root* holds the global config."""
+    return (
+        f"{root} is not a project: its .fw-context directory holds the global config of fw-context. "
+        "Run the command in the directory of a project, or name a project."
+    )
+
+
 def is_initialized_project(root: Path) -> bool:
     """Tell if ``fw-context init`` set up *root*: its ``.fw-context/config.toml`` has ``[project] id``.
 
     This is the test of ``get_project_status``.  WHY not the directory
     ``.fw-context``: in the home directory that is the global directory of
     fw-context, and the home directory then read as a project.  WHY the
-    file and not ``load``: in the home directory the file is the global
-    config, and ``load`` refuses its LLM profiles as keys of a project
-    file.
+    file and not ``load``: a project stays a project when a different value
+    of its config cannot be used.
 
     Raises:
         ConfigError: the file cannot be read, or it is not valid TOML.
     """
+    if holds_global_config(root):
+        return False
     project = read_config_file(root / _PROJECT_CONFIG_DIR / _PROJECT_CONFIG_NAME).get("project")
     return isinstance(project, dict) and bool(project.get("id"))
 
@@ -2479,7 +2505,11 @@ def load(project_root: Path | None = None) -> Config:
         # Phase 2: deep-merge project config (shared via git).
         # Uses _deep_merge so nested sections accumulate — [index] keys
         # from global and project config coexist.
-        proj_data = read_config_file(proj_path)
+        # In the home directory this file is the global config, which phase 1
+        # merged and checked.  A check as a project file refused its LLM
+        # profiles, and each command failed there.
+        in_home = holds_global_config(project_root)
+        proj_data = {} if in_home else read_config_file(proj_path)
         _check_layer(proj_data, proj_path, warnings, global_file=False, project_file=True)
         _drop_retired_keys(proj_data, proj_path)
         _drop_selection_keys(proj_data, proj_path)
@@ -2500,6 +2530,12 @@ def load(project_root: Path | None = None) -> Config:
         selected_in.update({key: local_path for key in ("profile", "embed_profile") if key in (local_data.get("llm") or {})})
 
         _warn_retired_toolchains_file(project_root)
+
+        if in_home:
+            # The home directory is no project, also when an old release
+            # wrote an ID there: `fw-context init` refuses the directory,
+            # thus no other command can take it for a project.
+            data.pop("project", None)
 
     cfg = _from_dict(data)
     _resolve_llm_profile(data, cfg.llm, selected_in, global_path)

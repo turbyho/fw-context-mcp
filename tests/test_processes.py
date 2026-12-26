@@ -206,7 +206,9 @@ IGNORE_ONE = textwrap.dedent(f"""
     def handler(signum, frame):
         seen.append(signum)
         if len(seen) == 1:
-            print("IGNORED", flush=True)
+            # Not print: the signal can come while the main program is in
+            # its print, and Python refuses a second write to that buffer.
+            os.write(1, b"IGNORED\\n")
             return
         sys.exit({SECOND_EXIT})
 

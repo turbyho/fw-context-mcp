@@ -222,9 +222,14 @@ def _remove_variant(cfg_path: Path, name: str) -> int:
 
 def cmd_init_variants(args) -> int:
     """Dispatch ``fw-context init-variants`` to list/add/remove."""
+    from fw_context_mcp.config.settings import holds_global_config, no_project_message
     from fw_context_mcp.utils import resolve_project_root
 
     root = resolve_project_root(getattr(args, "project", None))
+    if holds_global_config(root):
+        # The builds would go into the global config, and apply to each project.
+        print(f"error: {no_project_message(root)}", file=sys.stderr)
+        return 1
     cfg_path = root / ".fw-context" / "config.toml"
     if not cfg_path.exists():
         print(f"error: {cfg_path} not found — run 'fw-context init' first", file=sys.stderr)

@@ -36,7 +36,7 @@ from pydantic import Field
 
 from ...config import ConfigError, derive_project_id
 from ...config import load as load_config
-from ...config.settings import Config
+from ...config.settings import Config, holds_global_config, no_project_message
 from ...indexer import _index_owner as index_owner
 from ...indexer import _run_marker
 from ...indexer.autobuild import AutobuildState, BuildProblem, build_advice, build_missing_reason, clear_missing_build
@@ -386,6 +386,8 @@ def _index_target(project_root: str | None) -> _IndexTarget | dict:
             "status": "not_initialized",
             "project_root": str(root),
             "index_message": (
+                f"{no_project_message(root)} list_projects gives the projects: give the name of one in `project`."
+                if holds_global_config(root) else
                 f"Project at {root} is not initialized. "
                 "Run `fw-context init` via bash to create a project ID and config, "
                 "then call get_project_status() again."
@@ -4483,10 +4485,7 @@ def configure_llm(
         # so the config directory (.fw-context/) exists.
         return {
             "status": "error",
-            "message": (
-                f"Project is not initialized. Run 'fw-context init' in the "
-                f"project root first. ({e.root})"
-            ),
+            "message": str(e),
         }
     except ConfigError as exc:
         # The documented answer, not the list of the error boundary of
