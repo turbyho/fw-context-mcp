@@ -108,10 +108,16 @@ class CleanupReport:
 
     *failures* holds the paths that could not be read or changed, with the
     reason; the cleanup goes on after each one.
+
+    *comment_changes* holds the changes of commented lines in the config
+    files.  WHY not in *removed_keys*: a comment has no effect on the
+    config, and the checks report each item of *removed_keys* as a value
+    that fw-context does not use.
     """
 
     removed_paths: list[Path] = field(default_factory=list)
     removed_keys: list[tuple[Path, str]] = field(default_factory=list)
+    comment_changes: list[tuple[Path, str]] = field(default_factory=list)
     failures: list[tuple[Path, str]] = field(default_factory=list)
 
     @property

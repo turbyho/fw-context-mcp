@@ -100,9 +100,10 @@ _PROFILE_COMMENT = '# profile = "local"   # the LLM profile of this project: a p
 def migrate_llm_profiles(project_root: Path | None, *, dry_run: bool = False) -> CleanupReport:
     """Convert the old ``[llm]`` keys of the global config and of the project into profiles.
 
-    Returns the report: ``removed_keys`` names each change (with
-    *dry_run*, each change that the run would make), ``failures`` each
-    file that it did not convert, and why.
+    Returns the report: ``removed_keys`` names each change of a value,
+    ``comment_changes`` each change of commented lines (with *dry_run*,
+    each change that the run would make), ``failures`` each file that it
+    did not convert, and why.
 
     The files change as one unit: each new text is made and checked
     first, and each file must be writable (``_write_problem``), else no
@@ -196,6 +197,7 @@ def migrate_llm_profiles(project_root: Path | None, *, dry_run: bool = False) ->
 
     # ── The commented lines, and the check of each new text ──
     texts: dict[Path, str] = {}
+    comments: dict[Path, list[str]] = {path: [] for path in documents}
     for path, (document, _original, _backup) in documents.items():
         text = tomlkit.dumps(document)
         new_text, dropped, added = _clean_comments(text, profile_line=path == local_path)
@@ -204,10 +206,14 @@ def migrate_llm_profiles(project_root: Path | None, *, dry_run: bool = False) ->
             # reported such a file as a file to correct.
             new_text, added = text, False
         if dropped:
-            changes[path].append(f"removed {dropped} old commented line(s) of [llm]")
+            comments[path].append(f"removed {dropped} old commented line(s) of [llm]")
         if added:
-            changes[path].append("added the commented [llm] profile line")
-        if not changes[path]:
+            comments[path].append("added the commented [llm] profile line")
+        if not changes[path] and (not comments[path] or _write_problem(path) is not None):
+            # A comment has no effect: a file that holds only old comments
+            # and cannot be written is no failure, and it does not stop the
+            # conversion of the other files.
+            comments[path] = []
             continue
         try:
             tomllib.loads(new_text)
@@ -254,6 +260,7 @@ def migrate_llm_profiles(project_root: Path | None, *, dry_run: bool = False) ->
                 for rest in order[number + 1:]
             ]
             break
+        report.comment_changes += [(path, label) for label in comments[path]]
     return report
 
 

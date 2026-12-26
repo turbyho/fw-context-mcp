@@ -449,12 +449,15 @@ def fix_config(_result, project_root=None) -> tuple[bool, str]:
     migration = migrate_llm_profiles(root)
     report = remove_unusable_values(root)
     changes = migration.removed_keys + report.removed_keys
+    comments = "; ".join(f"{path}: {label}" for path, label in migration.comment_changes)
     failures = migration.failures + report.failures
     removed = "; ".join(f"{path}: {label}" for path, label in changes)
     message = f"changed {len(changes)} config value(s) that fw-context cannot use: {removed}"
+    if comments:
+        message += f"; changed comments: {comments}"
     if failures:
         failed = "; ".join(f"{path}: {reason}" for path, reason in failures)
-        return False, f"{message}; {failed}" if changes else failed
+        return False, f"{message}; {failed}" if changes or comments else failed
     return True, message
 
 

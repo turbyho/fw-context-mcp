@@ -112,6 +112,13 @@ def _scope_of(path: Path) -> str:
     return GLOBAL if same else PROJECT
 
 
+def _config_error(problem: Exception) -> SetupIssue:
+    """Return the item for the error *problem* of ``load`` that no command repairs."""
+    path = getattr(problem, "path", None)
+    return SetupIssue("config-error", _scope_of(Path(path)) if path else PROJECT,
+                      f"{problem} No fw-context command repairs the file.")
+
+
 def config_issues(problem: Exception | None, root: Path | None) -> list[SetupIssue]:
     """Return the items of the config files: one for each file that holds a value that cannot be used.
 
@@ -121,12 +128,13 @@ def config_issues(problem: Exception | None, root: Path | None) -> list[SetupIss
     the first one of ``load``.
 
     A file that is not valid TOML gives one item without a command: no
-    command repairs it.
+    command repairs it.  The same item comes when ``load`` failed and the
+    dry runs found no value: the error of ``load`` must not get lost.
+
+    A change of commented lines gives no item: a comment has no effect.
     """
     if problem is not None and not getattr(problem, "values", False):
-        path = getattr(problem, "path", None)
-        return [SetupIssue("config-error", _scope_of(Path(path)) if path else PROJECT,
-                           f"{problem} Correct the file. No fw-context command repairs it.")]
+        return [_config_error(problem)]
     from .._llm_profile_migration import migrate_llm_profiles
     from ..housekeeping import remove_unusable_values
 
@@ -151,6 +159,8 @@ def config_issues(problem: Exception | None, root: Path | None) -> list[SetupIss
             "config-values", _scope_of(path), f"{path}: {lead}: {'; '.join(labels)}.{tail}",
             command=_FIX_CONFIG if can_fix else None,
         ))
+    if problem is not None and not issues:
+        return [_config_error(problem)]
     return issues
 
 

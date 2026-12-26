@@ -731,7 +731,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     from .._llm_profile_migration import migrate_llm_profiles
 
     migration = migrate_llm_profiles(project_root, dry_run=args.dry_run)
-    for path, label in migration.removed_keys:
+    for path, label in migration.removed_keys + migration.comment_changes:
         print(f"  [{'dry-run' if args.dry_run else 'fix'}] {path}: {label}")
     for path, reason in migration.failures:
         print(f"  [warn] {path}: {reason}")

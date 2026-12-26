@@ -457,6 +457,9 @@ def check_config(problem: Exception | None, project_root: str | Path | None = No
     When the files load, a value of a key of ``_TUNING_KEYS`` with the wrong
     type can still be there: ``load`` did not use it (a warning).  The row
     is then ``degraded`` and not critical, with the same list and fix.
+
+    The commented lines of an old template are not in the list: a comment
+    has no effect on the config.  ``fw-context init`` removes them.
     """
     if problem is not None and not getattr(problem, "values", False):
         return DepCheckResult(name="config", status="error", message=str(problem), critical=True)
@@ -475,6 +478,10 @@ def check_config(problem: Exception | None, project_root: str | Path | None = No
     parts += [f"{path}: {reason}" for path, reason in migration.failures + report.failures]
     if problem is None and not parts:
         return DepCheckResult(name="config", status="ok", message="the config files load", critical=False)
+    if problem is not None and not parts:
+        # The dry runs do not find each error of load: without its text,
+        # the row was an error with an empty list.
+        return DepCheckResult(name="config", status="error", message=str(problem), critical=True)
     if problem is None:
         lead = "config values that fw-context does not use (a lower file or the default applies): "
     else:

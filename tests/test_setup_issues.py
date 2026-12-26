@@ -1,4 +1,4 @@
-"""The MCP server gives an AI agent each setup issue, with its repair (decision of the user, 2026-12-12).
+"""The MCP server gives an AI agent each setup issue, with its repair.
 
 Before, the problems of the setup were in three tools and in different
 fields, and a missing selection of the AI tools was in no answer.  An
@@ -18,11 +18,13 @@ from pathlib import Path
 import pytest
 
 import fw_context_mcp
+from fw_context_mcp._llm_profile_migration import migrate_llm_profiles
 from fw_context_mcp.cli._init import cmd_init
 from fw_context_mcp.config import _ai_tools, settings
 from fw_context_mcp.config import tools as tool_registry
 from fw_context_mcp.config.tools import MARKER_END, MARKER_START, TOOLS
 from fw_context_mcp.deps import _checks, _setup_issues, run_full_check
+from fw_context_mcp.deps._checks import check_config
 from fw_context_mcp.mcp.handlers import maintenance
 from fw_context_mcp.mcp.shared import client
 from tests.test_ai_tools_selection import _init_args, home, project, registered  # noqa: F401 — fixtures
@@ -219,6 +221,49 @@ def test_a_value_of_the_global_config_is_a_global_item(initialized: Path):
 
     assert [(issue.id, issue.scope) for issue in issues] == [("config-values", "global")]
     assert "not-a-tool" in issues[0].message
+
+
+def _add_to_llm(project: Path, lines: str) -> None:
+    """Put *lines* at the start of the section ``[llm]`` of ``local.toml``."""
+    local = project / ".fw-context" / "local.toml"
+    text = local.read_text(encoding="utf-8")
+    assert text.count("\n[llm]\n") == 1
+    local.write_text(text.replace("\n[llm]\n", f"\n[llm]\n{lines}"), encoding="utf-8")
+
+
+#: Commented lines of the ``[llm]`` template of an old release.
+_OLD_COMMENTS = '# ollama_url = "http://localhost:11434"\n# num_ctx = 16384\n'
+
+
+def test_old_commented_lines_are_no_item(initialized: Path):
+    """A comment has no effect: before, the item said that fw-context does not use these "values"."""
+    _add_to_llm(initialized, _OLD_COMMENTS)
+    migration = migrate_llm_profiles(initialized, dry_run=True)
+    assert migration.comment_changes and not migration.removed_keys, "the project must hold old comments only"
+
+    assert _setup_issues.config_issues(None, initialized) == []
+    assert check_config(None, initialized).status == "ok"
+
+
+def test_an_item_of_a_value_does_not_name_the_comments(initialized: Path):
+    _add_to_llm(initialized, _OLD_COMMENTS + 'enabled = "x"\n')
+
+    (issue,) = _setup_issues.config_issues(None, initialized)
+
+    assert "enabled" in issue.message
+    assert "comment" not in issue.message
+
+
+def test_an_error_of_load_that_the_dry_runs_do_not_find_keeps_its_text(initialized: Path):
+    problem = settings.ConfigError(settings._GLOBAL_CONFIG_PATH, "a problem of load", values=True)
+
+    (issue,) = _setup_issues.config_issues(problem, initialized)
+    row = check_config(problem, initialized)
+
+    assert (issue.id, issue.scope, issue.command) == ("config-error", "global", None)
+    assert "a problem of load" in issue.message
+    assert (row.status, row.fix_cmd) == ("error", None)
+    assert "a problem of load" in row.message
 
 
 def test_a_file_that_is_not_toml_is_an_item_without_a_command(initialized: Path):

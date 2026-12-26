@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from fw_context_mcp import _llm_profile_migration
 from fw_context_mcp._llm_profile_migration import migrate_llm_profiles
 from fw_context_mcp.config import settings
 from fw_context_mcp.config._profiles import set_profile
@@ -322,7 +323,7 @@ def test_a_second_migration_changes_nothing(home):
 
     report = migrate_llm_profiles(_project(home))
 
-    assert report.removed_keys == [] and report.failures == []
+    assert report.removed_keys == [] and report.comment_changes == [] and report.failures == []
     assert (_global(home).read_text(encoding="utf-8"), _local(home).read_text(encoding="utf-8")) == texts
 
 
@@ -575,7 +576,7 @@ def test_a_valid_local_toml_gets_no_commented_line_alone(home):
 
     report = migrate_llm_profiles(_project(home), dry_run=True)
 
-    assert report.removed_keys == [] and report.failures == []
+    assert report.removed_keys == [] and report.comment_changes == [] and report.failures == []
 
 
 def test_the_error_of_a_file_with_an_api_key_tells_that_the_key_moves_to_the_keyring(home):
@@ -595,7 +596,41 @@ def test_a_valid_config_toml_gets_no_commented_line(home):
 
     report = migrate_llm_profiles(_project(home), dry_run=True)
 
-    assert report.removed_keys == [] and report.failures == []
+    assert report.removed_keys == [] and report.comment_changes == [] and report.failures == []
+
+
+#: ``[llm]`` with commented lines of an old template and no value.
+_ONLY_OLD_COMMENTS = '[llm]\n# ollama_url = "http://localhost:11434"\n# num_ctx = 16384\n'
+
+
+def test_a_file_of_old_comments_that_cannot_be_written_is_no_failure(home, monkeypatch):
+    """A comment has no effect: a read-only file with old comments only does not stop the conversion of the others."""
+    _write(_global(home), OLD_GLOBAL)
+    _write(_local(home), _ONLY_OLD_COMMENTS)
+    write_problem = _llm_profile_migration._write_problem
+    monkeypatch.setattr(_llm_profile_migration, "_write_problem",
+                        lambda path: "read-only" if path == _local(home) else write_problem(path))
+
+    report = migrate_llm_profiles(_project(home))
+
+    assert report.failures == [] and report.comment_changes == []
+    assert {path for path, _label in report.removed_keys} == {_global(home)}
+    assert _local(home).read_text(encoding="utf-8") == _ONLY_OLD_COMMENTS
+
+
+def test_the_fix_names_the_changed_comments_also_when_a_file_fails(home, monkeypatch):
+    from fw_context_mcp import housekeeping
+    from fw_context_mcp.deps._fixes import fix_config
+
+    _write(_global(home), TWO_PROFILES)
+    _write(_local(home), _ONLY_OLD_COMMENTS)
+    failed = housekeeping.CleanupReport(failures=[(_config(home), "a failure of the write")])
+    monkeypatch.setattr(housekeeping, "remove_unusable_values", lambda root: failed)
+
+    ok, message = fix_config(None, _project(home))
+
+    assert not ok
+    assert "old commented line(s)" in message and "a failure of the write" in message
 
 
 # ── init: a shared profile changes only after a question ──
