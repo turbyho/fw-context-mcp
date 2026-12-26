@@ -478,8 +478,8 @@ def _store_symbol_rows(
     # rows: the run decides the merge and the places of the class templates
     # from the definitions of all files (indexer/_odr.py).
     insert_type_places(conn, [
-        (config_hash, file_id_cache[_normalize_file_path(s.file, project_root)], *s.odr_place)
-        for s in syms if s.odr_place is not None
+        (config_hash, file_id_cache[_normalize_file_path(s.file, project_root)], place[0], place[1], place[2])
+        for s in syms if (place := s.odr_place) is not None
     ])
     return len(rows), file_proj
 

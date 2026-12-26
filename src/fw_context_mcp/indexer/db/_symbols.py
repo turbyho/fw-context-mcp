@@ -62,6 +62,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Iterable, Sequence
+from typing import Any
 
 from fw_context_mcp.utils import is_db_exception
 
@@ -378,7 +379,7 @@ def insert_symbols_batch(
 
     # The two last values are optional: (link_name, is_tentative).
     defaults = ("", 0)
-    full = [(*row, *defaults[len(row) - 24:]) for row in rows]
+    full: list[tuple[Any, ...]] = [(*row, *defaults[len(row) - 24:]) for row in rows]
     conn.execute(_STALE_FILES_DDL)
     if conn.execute("SELECT 1 FROM temp.stale_files LIMIT 1").fetchone() is not None:
         _drop_old_data_of_stale_rows(conn, [(row[0], row[4]) for row in full])

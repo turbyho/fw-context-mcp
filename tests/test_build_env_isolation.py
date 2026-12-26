@@ -149,6 +149,9 @@ def test_configured_bash_env_still_reaches_the_build(
     """extra_env is a declared intent and overrides the strip."""
     script, trace = hook
     monkeypatch.delenv("BASH_ENV", raising=False)
+    # bash that sshd starts reads ~/.bashrc and not BASH_ENV: it looks for
+    # SSH_CLIENT in the environment.  A run of the tests over SSH failed.
+    monkeypatch.delenv("SSH_CLIENT", raising=False)
 
     activate = tmp_path / "activate.sh"
     activate.write_text("true\n", encoding="utf-8")

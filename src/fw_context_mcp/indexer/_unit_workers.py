@@ -37,17 +37,24 @@ import logging.handlers
 import multiprocessing
 import queue
 import signal
+import sys
 import threading
 import time
 import traceback
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
-from multiprocessing.connection import Connection, wait
+from multiprocessing.connection import wait
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    # ``Pipe()`` gives a different class on Windows, with the same methods.
+    if sys.platform == "win32":
+        from multiprocessing.connection import PipeConnection as Connection
+    else:
+        from multiprocessing.connection import Connection
+
     from ._claims import UnitReads
     from ._prepare import PreparedUnit
     from ._usr import TypeDecisions
