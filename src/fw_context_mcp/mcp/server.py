@@ -92,6 +92,7 @@ from ..config import ConfigError
 from ..utils import AmbiguousProjectError, resolve_project_root
 from .background import _ensure_daemon_running
 from .handlers import callgraph, inheritance, maintenance, search, source, variables
+from .shared.client import set_client_name_reader
 from .shared.context import _check_server_ready
 from .shared.index_state import annotate_index_state
 
@@ -974,6 +975,12 @@ mcp = FastMCP(
         "    or the default applies, and the tools work. Tell the operator each\n"
         "    line. With the approval of the operator, `fw-context doctor --fix\n"
         "    --only config` removes them.\n"
+        "  • `setup_issues` (a list, with each status) — the setup of fw-context\n"
+        "    is not complete: `scope` says if the item is of the machine\n"
+        "    (`global`) or of this project. The tools work. Tell the operator each\n"
+        "    `message`. `command` repairs the item: run it only with the approval\n"
+        "    of the operator. For `<id>` in a command, ask the operator, and use\n"
+        "    the IDs of `choices`. `docs` links to the procedure.\n"
         "  • `analysis.complete: false` — the LLM analysis of some symbols is\n"
         "    missing. The tools work, and they give no llm_analysis for those\n"
         "    symbols. When `index_message` says that symbols wait for the analysis\n"
@@ -1214,6 +1221,28 @@ mcp = FastMCP(
 # _forbid_unknown_tool_arguments must run BEFORE the first registration —
 # it changes the base model from which FastMCP builds each argument model.
 _forbid_unknown_tool_arguments()
+
+
+def _client_name_of_request() -> str | None:
+    """Return ``clientInfo.name`` of the MCP client of the current request, or None.
+
+    The name comes from the ``initialize`` request of the session.  The
+    SDK keeps the request in a context variable, thus a handler on the
+    event loop and a handler in a worker thread (``asyncio.to_thread``
+    copies the context) read the same session.
+
+    A call that is no MCP request (``mcp.call_tool`` of a test or of a
+    script) has no session: the SDK then raises ``ValueError``, and the
+    call has no client.
+    """
+    try:
+        params = mcp.get_context().session.client_params
+    except ValueError:
+        return None
+    return params.clientInfo.name if params is not None else None
+
+
+set_client_name_reader(_client_name_of_request)
 
 # maintenance.py
 mcp.tool()(_with_project_selector(maintenance.check_dependencies))

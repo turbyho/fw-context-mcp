@@ -894,6 +894,13 @@ Without a selection it then writes no file of an AI tool, and the checklist
 names the command `fw-context ai-tools enable <id>`. An AI agent that runs
 `fw-context init` has no terminal: select the tools first.
 
+An AI agent gets the same information from the MCP server. The tool
+`get_project_status` gives the list [`setup_issues`](tools.md#setup_issues):
+an item when no tool is selected, with the command and the valid IDs, and an
+item for each instruction file of a selected tool that is not in the project
+or that an older fw-context wrote. `fw-context doctor` shows these findings
+in its check `ai-tools`.
+
 The selection is the table `[ai_tools]` of the config, see
 [Configuration](configuration.md#ai_tools--ai-tools).
 

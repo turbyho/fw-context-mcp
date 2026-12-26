@@ -34,8 +34,16 @@ def _run_deps_auto_fix(project_root: Path, *, dry_run: bool = False) -> tuple[li
 
     In *dry_run* mode, only the check runs (no ``pip install`` side
     effects) — ``after`` equals ``before``.
+
+    The check ``ai-tools`` does not run here.  WHY: it reports the
+    instruction files that this run of ``init`` writes in a later step,
+    thus the summary named a problem that the same run repairs.  The AI
+    tool step and the checklist of ``init`` report the selection.
     """
-    before = run_full_check(project_root=project_root)
+    from ..deps._checks import CHECK_ORDER
+
+    checks = {name for name, _ in CHECK_ORDER} - {"ai-tools"}
+    before = run_full_check(project_root=project_root, subset=checks)
     after = (
         run_fixes(before, project_root=project_root, skip_model_pulls=True, fix_config=False)
         if not dry_run else list(before)

@@ -2024,6 +2024,23 @@ _config_cache: OrderedDict[tuple, tuple[tuple[float | None, ...], Config]] = Ord
 _CONFIG_CACHE_MAX = 50
 
 
+def is_initialized_project(root: Path) -> bool:
+    """Tell if ``fw-context init`` set up *root*: its ``.fw-context/config.toml`` has ``[project] id``.
+
+    This is the test of ``get_project_status``.  WHY not the directory
+    ``.fw-context``: in the home directory that is the global directory of
+    fw-context, and the home directory then read as a project.  WHY the
+    file and not ``load``: in the home directory the file is the global
+    config, and ``load`` refuses its LLM profiles as keys of a project
+    file.
+
+    Raises:
+        ConfigError: the file cannot be read, or it is not valid TOML.
+    """
+    project = read_config_file(root / _PROJECT_CONFIG_DIR / _PROJECT_CONFIG_NAME).get("project")
+    return isinstance(project, dict) and bool(project.get("id"))
+
+
 def read_config_file(path: Path) -> dict:
     """Parse the config file *path*, or return ``{}`` when it does not exist.
 

@@ -75,6 +75,7 @@ from ...llm.ollama import check_setup
 from ...path_key import index_key, key_path
 from ...utils import HEADER_EXTENSIONS, resolve_project_root
 from ..background import read_reindex_progress, read_reindex_state
+from ..shared.client import client_name
 from ..shared.context import (
     _db_path,
     _detect_build_system,
@@ -316,16 +317,40 @@ class _IndexTarget:
         return self.reindex_state is not None
 
 
-def _with_config_warnings(result: dict, cfg: Config) -> dict:
-    """Add ``config_warnings`` to *result* when ``load`` did not use a value of a config file.
+def _with_config_warnings(result: dict, cfg: Config, root: Path) -> dict:
+    """Add ``config_warnings`` and ``setup_issues`` to *result*, each one only when it holds an item.
 
+    ``config_warnings``: ``load`` did not use a value of a config file.
     WHY in the status: a warning only in the log was the defect of the
     old "warning + default" rule, because nobody read it.  The caller
     tells the user, and ``fw-context doctor --fix --only config`` removes
     the values.
+
+    ``setup_issues``: see ``_with_setup_issues``.
     """
     if cfg.config_warnings:
         result["config_warnings"] = list(cfg.config_warnings)
+    return _with_setup_issues(result, root, is_project=bool(cfg.project.id))
+
+
+def _with_setup_issues(result: dict, root: Path, *, is_project: bool, problem: ConfigError | None = None) -> dict:
+    """Add ``setup_issues`` to *result* when the setup of the machine or of the project is not complete.
+
+    Each item names the problem, its scope, the command that repairs it
+    when one command does, and the link to the documentation
+    (``deps._setup_issues``).  The items come from checks that read files
+    only.  WHY in each answer, also for a project that is not initialized
+    and for a config file that cannot be used: the caller needs the repair
+    most in those states.
+
+    The name of the MCP client selects the tool that an item names
+    (``shared.client``).
+    """
+    from ...deps._setup_issues import setup_issues
+
+    issues = setup_issues(root, problem=problem, is_project=is_project, client_name=client_name())
+    if issues:
+        result["setup_issues"] = [issue.as_dict() for issue in issues]
     return result
 
 
@@ -347,7 +372,7 @@ def _index_target(project_root: str | None) -> _IndexTarget | dict:
     try:
         fw_cfg = load_config(root)
     except ConfigError as exc:
-        return {
+        return _with_setup_issues({
             "status": "config_error",
             "project_root": str(root),
             "config_file": str(exc.path),
@@ -355,7 +380,7 @@ def _index_target(project_root: str | None) -> _IndexTarget | dict:
                 f"{exc} Do not run `fw-context init` or `fw-context index`: they cannot "
                 "repair the file."
             ),
-        }
+        }, root, is_project=False, problem=exc)
     if not fw_cfg.project.id:
         return _with_config_warnings({
             "status": "not_initialized",
@@ -365,7 +390,7 @@ def _index_target(project_root: str | None) -> _IndexTarget | dict:
                 "Run `fw-context init` via bash to create a project ID and config, "
                 "then call get_project_status() again."
             ),
-        }, fw_cfg)
+        }, fw_cfg, root)
     db_path = fw_cfg.index.db_dir / fw_cfg.project.id / "index.db"
     if not db_path.exists():
         return _with_config_warnings({
@@ -377,7 +402,7 @@ def _index_target(project_root: str | None) -> _IndexTarget | dict:
                 "Run `fw-context index <path/to/compile_commands.json>` via bash "
                 "to build the index, then call get_project_status() again."
             ),
-        }, fw_cfg)
+        }, fw_cfg, root)
     # Read BEFORE the database: while a run is in progress the cache of
     # modified files can hold the counts from before it started.
     # The ID of this read of the config: a second read can meet a file
@@ -1161,7 +1186,7 @@ def _with_project_notes(result: dict, target: _IndexTarget, restart_reason: str,
     result["vec_available"] = vec_ok
     if vec_err is not None:
         result["vec_error"] = vec_err
-    return _with_config_warnings(result, target.cfg)
+    return _with_config_warnings(result, target.cfg, target.root)
 
 
 def _build_states(result: dict) -> list[str | None]:
@@ -1686,6 +1711,19 @@ def get_project_status(
         list) can come with each result that has a ``status`` other than
         ``"config_error"``: values of a config file that fw-context did not
         use.  Tell the user each line.
+
+        ``setup_issues`` (a list) can come with each result that has a
+        ``status``: the parts of the setup that are not complete.  Each
+        item: {id (str — the kind of the item), scope (str — "global" for
+        the machine, "project" for this project), message (str — tell the
+        user), command (str, optional — the command that repairs the item;
+        run it only with the approval of the user), choices (dict,
+        optional — the valid values of ``<id>`` in the command: ask the
+        user which ones apply), docs (str — the link to the procedure)}.
+        The kinds: ``ai-tools-not-selected``, ``ai-tools-client-not-selected``,
+        ``ai-tools-instructions``, ``config-values``, ``config-error``.
+        The items come from checks that read files only;
+        ``check_dependencies`` does the checks that ask a server.
     """
     return _with_version_state(_project_state(project_root, fast))
 
@@ -1717,7 +1755,7 @@ def _outdated_state(target: _IndexTarget, reason: str) -> dict:
         "reindex_reasons": reasons,
         "reindex_state": "failed" if failed else (target.reindex_state or "not_scheduled"),
         "index_message": f"{message} No tool reads a build of this index until a run adds the columns.",
-    }, target.cfg)
+    }, target.cfg, target.root)
 
 
 def _project_state(project_root: str | None, fast: bool) -> dict:
@@ -1926,7 +1964,8 @@ def get_build_info(
         a dict that holds ``error`` alone.  A project that is not
         initialized, that has no index, or whose config file cannot be used
         (``"config_error"``) gets the answer of ``get_project_status``.
-        ``config_warnings`` (a list) comes as in ``get_project_status``.
+        ``config_warnings`` and ``setup_issues`` (two lists) come as in
+        ``get_project_status``.
     """
     target = _index_target(project_root)
     if isinstance(target, dict):

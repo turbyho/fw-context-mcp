@@ -436,6 +436,12 @@ get_project_status() status:
     that fw-context did not use: a lower file or the default applies, and
     the tools work. Tell the operator each line. With the approval of the
     operator, `fw-context doctor --fix --only config` removes them.
+  • `setup_issues` (a list, with each status) — the setup of fw-context
+    is not complete: `scope` says if the item is of the machine
+    (`global`) or of this project. The tools work. Tell the operator each
+    `message`. `command` repairs the item: run it only with the approval
+    of the operator. For `<id>` in a command, ask the operator, and use
+    the IDs of `choices`. `docs` links to the procedure.
   • `analysis.complete: false` — the LLM analysis of some symbols is
     missing. The tools work, and they give no llm_analysis for those
     symbols. When `index_message` says that symbols wait for the analysis
@@ -789,9 +795,16 @@ class AiTool:
         mcp_config_key: JSON key in the ``mcp`` servers map for file-based
                         registration (e.g. ``"fw-context"``).
         targets: Where to inject fw-context instructions.
+        mcp_client_names: Each name that the tool sends as
+            ``clientInfo.name`` in the MCP ``initialize`` request.  The MCP
+            server reads it to name the tool that asks (``tool_of_client``).
+            Empty: the name was not measured.  WHY no guess: a wrong name
+            makes the server tell the operator to enable a tool that the
+            operator does not use.
     """
     id: str
     name: str
+    mcp_client_names: tuple[str, ...] = ()
     mcp_registration: str | None = None
     mcp_config_file: str | None = None
     mcp_config_key: str | None = None
@@ -817,6 +830,8 @@ TOOLS: dict[str, AiTool] = {
     "claude-code": AiTool(
         id="claude-code",
         name="Claude Code",
+        # Measured 2026-12-12 with Claude Code 2.1.332.
+        mcp_client_names=("claude-code",),
         mcp_registration="claude mcp add --scope user fw-context {bin}",
         agent_dirs_global=["~/.claude/agents"],
         agent_dirs_project=["{project}/.claude/agents"],
@@ -839,6 +854,8 @@ TOOLS: dict[str, AiTool] = {
     "opencode": AiTool(
         id="opencode",
         name="OpenCode",
+        # Measured 2026-12-12 with OpenCode 2.4.2.
+        mcp_client_names=("opencode",),
         mcp_config_file="~/.config/opencode/opencode.json",
         mcp_config_key="fw-context",
         agent_dirs_global=["~/.config/opencode/agents"],
@@ -891,6 +908,8 @@ TOOLS: dict[str, AiTool] = {
     "codex": AiTool(
         id="codex",
         name="Codex",
+        # Measured 2026-12-12 with Codex 0.172.0.
+        mcp_client_names=("codex-mcp-client",),
         mcp_registration="codex mcp add fw-context -- {bin}",
         agent_dirs_global=["~/.codex/agents"],
         agent_dirs_project=["{project}/.codex/agents"],
@@ -939,6 +958,20 @@ TOOLS: dict[str, AiTool] = {
         ],
     ),
 }
+
+
+def tool_of_client(client_name: str | None) -> str | None:
+    """Return the ID of the tool that sends *client_name* in the MCP ``initialize`` request, or None.
+
+    The match is exact (``AiTool.mcp_client_names``).  None also for a tool
+    whose name was not measured: the caller then names no tool.
+    """
+    if not client_name:
+        return None
+    for tool_id, tool in TOOLS.items():
+        if client_name in tool.mcp_client_names:
+            return tool_id
+    return None
 
 
 # ── Collision detection ─────────────────────────────────────────────────────
@@ -1014,3 +1047,49 @@ def check_target(target: InstructionTarget, project_root: Path | None = None) ->
         collision.has_unmarked_content = True
 
     return collision
+
+
+#: The states of ``instruction_state``.
+INSTRUCTIONS_CURRENT = "current"
+INSTRUCTIONS_OUTDATED = "outdated"
+INSTRUCTIONS_MISSING = "missing"
+INSTRUCTIONS_UNMARKED = "unmarked"
+INSTRUCTIONS_MANAGED = "managed"
+
+
+def instruction_state(target: InstructionTarget, project_root: Path | None = None) -> str:
+    """Tell if the file of *target* holds the instructions of this fw-context version.
+
+    Returns one of:
+
+    - ``INSTRUCTIONS_CURRENT``: ``fw-context init`` would not change the file.
+    - ``INSTRUCTIONS_OUTDATED``: the file holds a marked block, and ``init``
+      would change it: the text of an older version, a second block, or a
+      marker without a pair.
+    - ``INSTRUCTIONS_MISSING``: no file, or no fw-context text in it.
+    - ``INSTRUCTIONS_UNMARKED``: fw-context text without the markers.
+      ``init`` skips such a file without ``--force``.
+    - ``INSTRUCTIONS_MANAGED``: skillshare manages the directory.  ``init``
+      skips such a file without ``--force``.
+
+    WHY the comparison is "would an update change the file": this is the
+    rule of ``init`` itself (``replace_marked_blocks``), thus the two cannot
+    disagree.  The function reads the file, and writes nothing.
+    """
+    collision = check_target(target, project_root)
+    if collision.is_skillshare_managed:
+        return INSTRUCTIONS_MANAGED
+    if collision.has_unmarked_content:
+        return INSTRUCTIONS_UNMARKED
+    if not collision.has_marked_section:
+        return INSTRUCTIONS_MISSING
+    try:
+        text = collision.path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        # The file changed after check_target read it.
+        return INSTRUCTIONS_MISSING
+    body = target.render_instructions()
+    if target.method == "separate_file":
+        return INSTRUCTIONS_CURRENT if text == body else INSTRUCTIONS_OUTDATED
+    block = f"{MARKER_START}\n{body}\n{MARKER_END}\n"
+    return INSTRUCTIONS_CURRENT if replace_marked_blocks(text, block).text == text else INSTRUCTIONS_OUTDATED

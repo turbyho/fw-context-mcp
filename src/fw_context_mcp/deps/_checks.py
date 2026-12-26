@@ -646,6 +646,44 @@ def check_llm_profile(project_root: str | Path | None = None) -> DepCheckResult:
         critical=False)
 
 
+def check_ai_tools(project_root: str | Path | None = None) -> DepCheckResult:
+    """Say if the AI tools are selected, and if the project holds their current instruction files.
+
+    The items come from ``_setup_issues.ai_tool_issues``, which
+    ``get_project_status`` gives to an AI agent too.  The check reads
+    files only.  Not critical, and without a fix: the operator selects the
+    tools, and ``fw-context init`` writes the files.  The message names
+    the command of each item.
+    """
+    from ..config import settings
+    from ..utils import resolve_project_root
+    from ._setup_issues import ai_tool_issues
+
+    try:
+        root: Path | None = resolve_project_root(str(project_root) if project_root else None)
+    except OSError:
+        root = None
+    try:
+        is_project = root is not None and settings.is_initialized_project(root)
+        issues = ai_tool_issues(root, is_project=is_project)
+    except settings.ConfigError as exc:
+        return DepCheckResult(name="ai-tools", status="skipped",
+                              message=f"the config file {exc.path} cannot be used (check config)", critical=False)
+    if not issues:
+        return DepCheckResult(name="ai-tools", status="ok",
+                              message="the AI tools are selected, and their instruction files are current",
+                              critical=False)
+    parts = []
+    for issue in issues:
+        text = issue.message
+        if issue.command:
+            text += f" Command: {issue.command}"
+        if issue.choices:
+            text += f" (IDs: {', '.join(issue.choices)})"
+        parts.append(text)
+    return DepCheckResult(name="ai-tools", status="degraded", message=" ".join(parts), critical=False)
+
+
 def check_llm_models() -> DepCheckResult:
     """Say if the list of the models of Ollama in the global config is the list of this release.
 
@@ -1262,6 +1300,7 @@ CHECK_ORDER: list[tuple[str, Any]] = [
     ("watchfiles", check_watchfiles),
     ("tomli-w", check_tomli_w),
     ("config", check_config),
+    ("ai-tools", check_ai_tools),
     ("llm-models", check_llm_models),
     ("llm-profile", check_llm_profile),
     ("gpu-tools", check_gpu_tools),

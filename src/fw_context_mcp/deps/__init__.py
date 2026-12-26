@@ -167,7 +167,7 @@ def run_full_check(
                 r = fn(ctx["cfg"].llm)
             elif name == "llm-recommend":
                 r = fn(ctx["cfg"].llm, measure_progress)
-            elif name in ("db-integrity", "disk-space", "obsolete-files", "llm-profile"):
+            elif name in ("db-integrity", "disk-space", "obsolete-files", "llm-profile", "ai-tools"):
                 r = fn(project_root)
             else:
                 r = fn()

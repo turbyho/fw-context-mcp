@@ -992,6 +992,12 @@ without `config` does not repair the config files.
 - `tomli-w` — the `tomli-w` package is installed. `fw-context init` needs
   it to write the config files.
 - `config` — the config files load (see below).
+- `ai-tools` — the AI tools of the machine are selected, and the project
+  holds the current instruction file of each selected tool (see
+  [`fw-context ai-tools`](#fw-context-ai-tools)). Not critical, and without
+  a fix: the message names the command of each finding. The MCP tool
+  `get_project_status` gives the same findings in
+  [`setup_issues`](#setup_issues).
 - `llm-models` — the list of the models of Ollama in the global config is
   the list of this release (see
   [`[llm.models]`](configuration.md#llmmodels-and-llmembed_models--the-list-of-the-models-of-ollama)).
@@ -3470,6 +3476,36 @@ The field is not a status. Tell the user each line. With the approval of
 the user, `fw-context doctor --fix --only config` removes the values. See
 [A config file that fw-context cannot use](configuration.md#a-config-file-that-fw-context-cannot-use).
 
+<a id="setup_issues"></a>**`setup_issues`.** A list, one item for each part of the setup of
+fw-context that is not complete. The field is not a status, and it can come
+with each status, also with `"not_initialized"` and `"config_error"`. The
+tools work. Each item has these keys:
+
+| Key | Content |
+|---|---|
+| `id` | The kind of the item (see the table below). |
+| `scope` | `"global"`: the setup of the machine. `"project"`: the files of this project. |
+| `message` | The problem, and what the operator must decide. Tell the operator each message. |
+| `command` | The command that repairs the item. An item that needs an edit by hand has no command. Run a command only with the approval of the operator. |
+| `choices` | Only with `<id>` in the command: the valid IDs, each with its name. Ask the operator which ones apply. |
+| `docs` | The link to the procedure in this documentation, for the installed version. |
+
+| `id` | Problem | Command |
+|---|---|---|
+| `ai-tools-not-selected` | No AI tool is selected for this machine, thus `fw-context init` writes no file of an AI tool. | `fw-context ai-tools enable <id>` |
+| `ai-tools-client-not-selected` | The AI tool that asks is not a selected tool. A tool that a config file disables gives no item. | `fw-context ai-tools enable <id of the tool>` |
+| `ai-tools-instructions` | An instruction file of a selected tool is not in the project, or it holds the instructions of a different version. | `fw-context init`. No command when the file holds fw-context text without the markers. |
+| `config-values` | A config file holds values that fw-context does not use, or cannot use. One item for each file. | `fw-context doctor --fix --only config`, when the fix can remove a value |
+| `config-error` | A config file cannot be read, or it is not valid TOML. | None |
+
+The server reads the name of the AI tool from the MCP `initialize` request
+(`clientInfo.name`). The names of Claude Code, OpenCode and Codex are known.
+For a different client, the command of `ai-tools-not-selected` keeps `<id>`.
+
+The items come from checks that read files only. The checks that ask a
+server or read the database are in
+[`check_dependencies`](#check_dependencies).
+
 `modified_files_count` counts the files whose content no longer matches
 the index. Both modes count it. `fast` controls only the header check:
 `fast=true` (the default) reuses the cached manifest hashes, and
@@ -3612,7 +3648,8 @@ also holds `project_id`. For `"config_error"`, it also holds
 `config_file`. The two version fields (`client_restart_*` for an
 upgrade, and `update_notice`) can come with each result.
 [`config_warnings`](#get_project_status) can come with each result that
-has a status other than `"config_error"`.
+has a status other than `"config_error"`. [`setup_issues`](#setup_issues)
+can come with each result that has a status.
 
 #### `get_build_info`
 
@@ -3673,7 +3710,7 @@ index, or whose config file cannot be used gets the answer of
 `get_project_status` without the version fields: only `status`,
 `project_root`, `index_message`, and, when no index exists,
 `project_id`, or for `"config_error"`, `config_file`. `config_warnings`
-comes as in `get_project_status`.
+and `setup_issues` come as in `get_project_status`.
 
 `config_hash` identifies the build in the index. `compile_commands` is
 the `compile_commands.json` that the index run read for this build.
