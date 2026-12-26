@@ -943,7 +943,7 @@ def release_other_model(cfg: LLMConfig, phase: str) -> None:
     """Before *phase* (``"analysis"`` or ``"embeddings"``), unload the model of the other phase from Ollama.
 
     Only when the chat and the embeddings use one Ollama server: they then
-    share its GPU memory, and a model that ``keep_alive`` holds (10 min by
+    share its GPU memory, and a model that ``keep_alive`` holds (1 min by
     default) leaves the next model only the rest (measured 2026-10-20: a
     model of 3.5 GB ran 45 % on the GPU after three other models).  A chat
     on an API, or on another server, shares nothing.  A model that stays

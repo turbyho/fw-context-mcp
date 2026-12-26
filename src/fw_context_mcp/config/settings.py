@@ -203,7 +203,7 @@ analyze_symbols = true
 #     num_ctx         the context of a request in tokens (default 16384).  The
 #                     LLM analysis uses it as the upper limit, and selects a
 #                     context from the measured speed of the model
-#     keep_alive      how long the model stays loaded after a request (default "10m")
+#     keep_alive      how long the model stays loaded after a request (default "1m")
 #     auto_pull       true: pull a model that is not installed (default false)
 #     max_concurrent  Ollama requests at the same time in one process (default 1)
 #   An API (openai_compatible, openrouter, deepseek):
@@ -230,7 +230,7 @@ url = "http://localhost:11434"
 # 'fw-context llm recommend' recommends a model for this machine.
 model = "qwen2.5-coder:14b"
 num_ctx = 16384
-# keep_alive = "10m"
+# keep_alive = "1m"
 # timeout = 600.0
 
 # An API (the source code goes to its host); the key: 'fw-context llm key set deepseek'
@@ -487,9 +487,11 @@ class LLMConfig:
             the model runs on CPU. Embed requests use ``timeout * 2``.
         debug_log: Optional path to a JSONL file for debugging LLM prompts/responses.
         keep_alive: How long Ollama keeps the model loaded in VRAM after a request.
-            ``"10m"`` (default) means the model stays loaded for 10 minutes of
+            ``"1m"`` (default) means the model stays loaded for 1 minute of
             inactivity before unloading.  During indexing (~40 back-to-back
             requests), this prevents per-request model loading (~2-5 s each).
+            WHY not longer: the model holds the GPU memory that other
+            programs need, and after a pause one load costs only seconds.
             Set ``"0"`` to unload immediately (saves VRAM, adds latency).
             Set ``"-1"`` to keep loaded indefinitely.
         analyze_symbols: Generate per-symbol summaries, inputs, and outputs during indexing.
@@ -535,7 +537,7 @@ class LLMConfig:
     embed_dim: int | None = None
     num_ctx: int = 16384
     timeout: float = 600.0
-    keep_alive: str = "10m"
+    keep_alive: str = "1m"
     debug_log: Path | None = None
     analyze_symbols: bool = True
     analyze_vendor: bool = False

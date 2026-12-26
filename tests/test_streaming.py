@@ -652,7 +652,7 @@ class TestPlanBOllamaStreaming:
         cfg = _cfg(chat_api_base=None, stream=True)
         call_llm("prompt", cfg)
         _, kwargs = mock_stream.call_args
-        assert kwargs["json"]["keep_alive"] == "10m"
+        assert kwargs["json"]["keep_alive"] == "1m"
         assert "options" in kwargs["json"]
         assert kwargs["json"]["options"]["num_ctx"] == 16384
 

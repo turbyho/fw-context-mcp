@@ -40,7 +40,7 @@ def _cfg(
     timeout: float = 30.0,
     debug_log: Path | None = None,
     num_ctx: int = 16384,
-    keep_alive: str = "10m",
+    keep_alive: str = "1m",
 ) -> LLMConfig:
     return LLMConfig(
         chat_api_base=chat_api_base,
