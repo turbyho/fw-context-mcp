@@ -158,3 +158,40 @@ def test_a_reindex_by_another_connection_drops_the_cached_pairs(tmp_path):
     reader.close()
 
     assert names == {"main"}
+
+
+@pytest.mark.parametrize("query", [find_all_callers_recursive, find_callees_recursive])
+def test_a_query_leaves_no_transaction_open(db, query):
+    """The server keeps the connection, and nothing ended the transaction of a query.
+
+    The alias pairs went into a temporary table, and that write opened a
+    transaction.  A later write on the same connection then kept the write
+    lock of the index, and an index run got ``database is locked``.
+    """
+    db.commit()  # the rows of the fixture
+
+    assert query(db, CH, "uart_irq" if query is find_callees_recursive else "__uart_irq")
+
+    assert not db.in_transaction
+
+
+def test_a_build_can_have_many_alias_pairs(db):
+    """1200 pairs, as in a project with a weak alias for each interrupt of a vendor library."""
+    fid = upsert_file(db, CH, "src/uart.c", "c")
+    symbols, refs = [], []
+    for i in range(1200):
+        symbols += [
+            _symbol(fid, f"irq{i}", f"u_alias{i}", 1000 + i, definition=False),
+            _symbol(fid, f"__irq{i}", f"u_def{i}", 3000 + i),
+        ]
+        refs += [
+            _ref(f"u_alias{i}", 100 + i, "u_main", "call"),
+            _ref("u_hw_read", 3000 + i, f"u_def{i}", "call"),
+        ]
+    insert_symbols_batch(db, symbols)
+    insert_refs_batch(db, refs)
+    db.commit()
+
+    names = {row["name"] for row in find_callees_recursive(db, CH, "irq1199")}
+
+    assert names == {"hw_read"}

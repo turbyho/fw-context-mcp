@@ -40,7 +40,7 @@ C/C++ weak aliases (``__attribute__((weak, alias("__func")))``) create
 symbols that appear as declarations in the index but whose bodies exist
 under a different USR (the ``__``-prefixed definition).  Without alias
 bridging, callers and callees of the alias declaration would appear empty.
-The ``_get_alias_pairs()`` function detects these pairs and ``_build_alias_temp_table()``
+The ``_get_alias_pairs()`` function detects these pairs and ``_alias_pairs_cte()``
 injects synthetic edges into the query, so graph traversal passes through
 aliases transparently.
 
@@ -65,6 +65,7 @@ any call-path query that can reach ``main``.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
@@ -291,32 +292,30 @@ def _get_alias_pairs(conn: sqlite3.Connection, config_hash: str) -> list[tuple[s
     return pairs
 
 
-def _build_alias_temp_table(
-    conn: sqlite3.Connection, alias_pairs: list[tuple[str, str]]
-) -> tuple[str, list[str]]:
-    """Populate a temporary table with alias pairs and return a CTE fragment.
+def _alias_pairs_cte(alias_pairs: list[tuple[str, str]]) -> tuple[str, list[str]]:
+    """Return a CTE definition that holds the alias pairs, and its parameters.
 
-    Why a temp table over a VALUES clause: SQLite's
-    ``SQLITE_LIMIT_COMPOUND_SELECT`` (default 500) caps the number of
-    rows in a VALUES clause.  Large firmware projects can have 1000+
-    weak-alias pairs (e.g., STM32 HAL with per-peripheral weak aliases).
-    A temp table has no such limit.
+    WHY one JSON parameter and not a VALUES clause: the text of the query
+    and the number of its parameters stay the same for each number of pairs.
+    Large firmware projects can have 1000+ weak-alias pairs (e.g., STM32 HAL
+    with per-peripheral weak aliases).
 
-    Returns ``(cte_fragment, [])`` where *cte_fragment* is a CTE
-    definition string, or ``""`` when *alias_pairs* is empty.
-    The empty-string case avoids injecting a CTE with zero rows,
-    which would still add parsing overhead to the SQL statement.
+    WHY not a temporary table: a write opens a transaction in the
+    connection, also when it goes to a temporary table.  The server keeps
+    one connection for all its queries, and nothing ended that transaction.
+    A later write of ``reindex_file`` then kept the write lock of the index,
+    and an index run got ``database is locked``.
+
+    Returns ``(cte_fragment, params)``, or ``("", [])`` when *alias_pairs*
+    is empty.  The empty case avoids a CTE with zero rows, which would
+    still add parsing overhead to the SQL statement.
     """
     if not alias_pairs:
         return "", []
-    conn.execute(
-        "CREATE TEMP TABLE IF NOT EXISTS _alias_pairs(decl_usr TEXT, def_usr TEXT)"
-    )
-    conn.execute("DELETE FROM _alias_pairs")
-    conn.executemany("INSERT INTO _alias_pairs VALUES (?, ?)", alias_pairs)
     return (
-        "alias_pairs(decl_usr, def_usr) AS (SELECT * FROM _alias_pairs),",
-        [],
+        "alias_pairs(decl_usr, def_usr) AS MATERIALIZED ("
+        "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)),",
+        [json.dumps(alias_pairs)],
     )
 
 
@@ -803,7 +802,7 @@ def walk_recursive(
         return [], 0
 
     alias_pairs = _get_alias_pairs(conn, config_hash)
-    alias_cte, _alias_params = _build_alias_temp_table(conn, alias_pairs)
+    alias_cte, alias_params = _alias_pairs_cte(alias_pairs)
     edge_kinds = "ref_kind IN ('call', 'indirect', 'implicit_construct')"
     alias_join = (
         f"UNION ALL {sql['alias']} WHERE r.config_hash = ? AND r.{edge_kinds}"
@@ -850,7 +849,7 @@ def walk_recursive(
         LIMIT ? OFFSET ?"""
 
     def _run(page_limit: int, page_offset: int) -> list[sqlite3.Row]:
-        params: list[object] = [config_hash]
+        params: list[object] = [*alias_params, config_hash]
         if alias_cte:
             params.append(config_hash)
         params.extend(usrs)
