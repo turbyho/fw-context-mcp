@@ -1213,6 +1213,10 @@ def compute_config_hash(
         # unchanged unit kept the rows of the old keys, and no run lowers
         # is_project.  It also writes the expanded values of the macros by
         # the units that read each file (macros.store_values_of_build).
+        # /20 marks the slot facts of a declaration that a macro argument
+        # initializes, and the calls by a name in parentheses: an unchanged
+        # unit kept no such fact, and the address of the function as an
+        # `indirect` reference.
         #
         # WHY the format version belongs in THIS hash: a new config_hash
         # leaves no row for the build, thus a plain `fw-context index` writes
@@ -1223,7 +1227,7 @@ def compute_config_hash(
         #
         # Every existing index therefore gets one final reindex, which is
         # intended.
-        "_format": "fw-context-cc/19",
+        "_format": "fw-context-cc/20",
         "project_root": str(project_root),
         # WHY only these two: config_hash answers "could the same source text
         # compile to something different now?"  Macros flip #ifdef, and the

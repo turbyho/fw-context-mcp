@@ -195,7 +195,13 @@ __all__ = [
 #      of each unit that reads the file of the row.  Before it, the last
 #      unit of the run wrote its definition into each row of the name, also
 #      of a header that it does not read.
-CURRENT_ROW_FORMAT = "fw-context-rows/17"
+# /18 — the slot facts hold the initializer that a macro argument gives
+#      (`REGISTER(m, { id, run })`), and `refs` holds a call by a name in
+#      parentheses (`(fn)(x)`) as a call.  Before it, the callback of such a
+#      declaration had no slot, an indirect call in such an argument was
+#      missing, and `(fn)(x)` was an address that the code takes: a function
+#      that the build calls was "possibly dead".
+CURRENT_ROW_FORMAT = "fw-context-rows/18"
 
 # The config-hash format that was current when CURRENT_ROW_FORMAT last moved.
 #
@@ -210,7 +216,7 @@ CURRENT_ROW_FORMAT = "fw-context-rows/17"
 # the build, thus a plain `fw-context index` writes every file and every
 # body again.  The two must therefore move together, and
 # `test_row_format_invalidation.py` fails when only one of them does.
-ROW_FORMAT_PAIRED_WITH = "fw-context-cc/19"
+ROW_FORMAT_PAIRED_WITH = "fw-context-cc/20"
 
 
 def _row_format_number(value: str) -> int | None:
@@ -313,6 +319,11 @@ _ROW_FORMAT_FAULTS: tuple[tuple[int, str], ...] = (
          "a file of the project, thus project_only answers can hold vendor code; "
          "and the expanded value of a macro is the definition at the end of the "
          "last unit of the run, also of a unit that does not read its file"),
+    (17, "a function that a macro argument stores (a callback of a plug-in, "
+         "a Zephyr device or shell command) has no slot, an indirect call in "
+         "such an argument is missing, and a call by a name in parentheses is "
+         "an address, thus find_dead_code can give a live function as "
+         "possibly dead"),
 )
 
 

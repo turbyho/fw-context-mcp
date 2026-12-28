@@ -54,7 +54,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ._callee import _named_target, _operands
 from ._file_level import FileLevelCursors
+from ._initializer import initializer_of
 from ._libclang import cindex as cx
 from ._missing_include import MissingInclude, find_missing_includes
 from ._overrides import VIRTUAL_METHOD_KINDS, extract_overrides
@@ -386,7 +388,6 @@ def _docstring(cursor: cx.Cursor) -> str:
 
 def _find_fn_refs_in_expr(
     cursor: cx.Cursor,
-    _skip_usr: str | None = None,
     _depth: int = 0,
     expected: cx.Type | None = None,
 ) -> list[tuple[cx.Cursor, cx.SourceLocation]]:
@@ -423,13 +424,10 @@ def _find_fn_refs_in_expr(
             if expected is None:
                 return results
             for target in _resolve_overload_set(ref, expected):
-                if not (_skip_usr and cursor_usr(target) == _skip_usr) and target.location.file:
+                if target.location.file:
                     results.append((target, cursor.location))
             return results
         if ref is not None and ref.kind in _INDIRECT_TARGET_KINDS:
-            # Skip if this is the callee of the enclosing function call
-            if _skip_usr and cursor_usr(ref) == _skip_usr:
-                return results
             if ref.location.file:
                 results.append((ref, cursor.location))
         return results
@@ -437,30 +435,16 @@ def _find_fn_refs_in_expr(
     # Address-of operator (&) — peel and recurse into the operand
     if cursor.kind == cx.CursorKind.UNARY_OPERATOR:
         for child in cursor.get_children():
-            results.extend(_find_fn_refs_in_expr(child, _skip_usr, _depth + 1, expected))
+            results.extend(_find_fn_refs_in_expr(child, _depth + 1, expected))
         return results
 
     # Nested call expression — e.g. callback(&Class::method, this).
-    # Always recurse into arguments to find function pointer targets.
-    # When the nested callee is directly resolvable AND has a valid file
-    # location (not a built-in), upgrade _skip_usr to that callee's USR.
-    # This prevents emitting indirect edges for the callee's OWN children:
-    # e.g. inside ``callback(&handler, this)``, ``callback`` itself is the
-    # callee, so its parameters (handler's address) should NOT also be
-    # recorded as if they were called by ``callback``.
-    # If the nested callee cannot be resolved (template wrapper), keep the
-    # outer _skip_usr — we still descend into arguments to find targets.
+    # Always recurse into the operands to find function pointer targets, also
+    # when libclang gives no function of the call (a template wrapper).  The
+    # reference that names the function of the call takes no address.
     if cursor.kind == cx.CursorKind.CALL_EXPR:
-        nested_callee = cursor.referenced
-        nested_skip = _skip_usr
-        if nested_callee is not None:
-            nested_callee_usr = cursor_usr(nested_callee)
-            if nested_callee_usr:
-                loc = nested_callee.location
-                if loc.file:
-                    nested_skip = nested_callee_usr
-        for child in cursor.get_children():
-            results.extend(_find_fn_refs_in_expr(child, nested_skip, _depth + 1))
+        for child in _operands(cursor):
+            results.extend(_find_fn_refs_in_expr(child, _depth + 1))
         return results
 
     # Default: recurse into all children (handles implicit casts, parentheses, etc.)
@@ -468,7 +452,7 @@ def _find_fn_refs_in_expr(
     # element does not reach it.
     inner_expected = None if cursor.kind == cx.CursorKind.LAMBDA_EXPR else expected
     for child in cursor.get_children():
-        results.extend(_find_fn_refs_in_expr(child, _skip_usr, _depth + 1, inner_expected))
+        results.extend(_find_fn_refs_in_expr(child, _depth + 1, inner_expected))
 
     return results
 
@@ -1079,7 +1063,7 @@ def _walk_template_instances(
         for node, frame in _body_cursors(definition):
             if node.kind not in _REF_KINDS:
                 continue
-            target = node.referenced
+            target = _named_target(node)
             if target is None:
                 continue
             if node.kind == cx.CursorKind.DECL_REF_EXPR:
@@ -1185,7 +1169,6 @@ def _emit_fn_ptr_targets(
     caller_usr: str | None,
     seen_ref: _SeenRefs,
     refs: list[Reference],
-    skip_usr: str | None = None,
     in_init_list: bool = False,
     slot_index: int | None = None,
     expected_type: cx.Type | None = None,
@@ -1223,16 +1206,21 @@ def _emit_fn_ptr_targets(
         in_init_list and expr_cursor.kind == cx.CursorKind.CALL_EXPR
     ):
         scanned = [expr_cursor]
+    elif expr_cursor.kind == cx.CursorKind.CALL_EXPR:
+        scanned = _operands(expr_cursor)
+    elif expr_cursor.kind == cx.CursorKind.VAR_DECL:
+        # The function in the type (`__typeof__(f) *hook`) is not evaluated.
+        expressions = [child for child in expr_cursor.get_children() if child.kind.is_expression()]
+        initializer = initializer_of(expr_cursor, expressions)
+        scanned = [initializer] if initializer is not None else []
     else:
         scanned = list(expr_cursor.get_children())
 
     for child in scanned:
-        targets = _find_fn_refs_in_expr(child, skip_usr, expected=expected_type)
+        targets = _find_fn_refs_in_expr(child, expected=expected_type)
         if not targets:
             continue
         for target, site in targets:
-            if cursor_usr(target) == skip_usr:
-                continue
             target_usr = _code_usr(target)
             target_loc = target.location
             if target_loc.file and site.file:
@@ -1823,7 +1811,7 @@ def _add_ref(refs: list[Reference], seen_ref: _SeenRefs, to_usr: str,
 def _handle_direct_refs(cursor: cx.Cursor, cur_fn: str | None, refs: list[Reference],
                        seen_ref: _SeenRefs, static_init_calls: set[int],
                        instance_seeds: dict[str, cx.Cursor]) -> None:
-    """Direct call/ref/member references from ``cursor.referenced``, and run-time vectors.
+    """Direct call/ref/member references from ``_named_target``, and run-time vectors.
 
     WHY no fallback for a CALL_EXPR without a target: two fallbacks once
     wrote a call edge for it.  The field-call fallback took the method of a
@@ -1850,7 +1838,7 @@ def _handle_direct_refs(cursor: cx.Cursor, cur_fn: str | None, refs: list[Refere
     loc = cursor.location
     ref_kind = _REF_KINDS.get(cursor.kind)
     if ref_kind is not None:
-        referenced = cursor.referenced
+        referenced = _named_target(cursor)
         if referenced is not None:
             # A seed of the walk of the template instances: the written code
             # of this unit names the instance.
@@ -1907,17 +1895,7 @@ def _handle_fn_ptr_as_argument(cursor: cx.Cursor, cur_fn: str | None,
     ``attach`` is template-obscured).  The parameter that receives the
     function is a slot fact (``_slots.py``).
     """
-    direct_callee = cursor.referenced
-    direct_callee_usr = cursor_usr(direct_callee) if direct_callee else None
-
-    for arg in cursor.get_arguments():
-        targets = _find_fn_refs_in_expr(arg, direct_callee_usr)
-        for target, site in targets:
-            raw_usr = cursor_usr(target)
-            target_usr = _code_usr(target)
-            if raw_usr and raw_usr != direct_callee_usr and site.file:
-                _add_ref(refs, seen_ref, target_usr, site, cur_fn, "indirect", RefOrigin.DIRECT)
-    _emit_fn_ptr_targets(cursor, cur_fn, seen_ref, refs, direct_callee_usr)
+    _emit_fn_ptr_targets(cursor, cur_fn, seen_ref, refs)
 
 
 def _init_list_is_positional(cursor: cx.Cursor) -> bool:

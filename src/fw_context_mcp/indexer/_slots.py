@@ -48,7 +48,20 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 from . import symbols as _sym
+from ._callee import (
+    _ADDRESS_KINDS,
+    _FUNCTIONS,
+    _OPERATOR_NAME,
+    _REFERENCE_EXPRESSIONS,
+    _TRANSPARENT,
+    _callee,
+    _direct_function,
+    _has_callee,
+    _kind,
+    _unwrap,
+)
 from ._file_level import FileLevelCursors
+from ._initializer import initializer_of
 from ._libclang import cindex as cx
 from ._usr import cursor_usr
 from .models import SlotArgument, SlotEscape, SlotFlow, SlotSite, SlotSource
@@ -56,14 +69,6 @@ from .models import SlotArgument, SlotEscape, SlotFlow, SlotSite, SlotSource
 _K = cx.CursorKind
 _T = cx.TypeKind
 
-_FUNCTIONS = frozenset({
-    _K.FUNCTION_DECL, _K.CXX_METHOD, _K.CONSTRUCTOR, _K.DESTRUCTOR,
-    _K.CONVERSION_FUNCTION, _K.FUNCTION_TEMPLATE,
-})
-# The kinds whose address is a function value.
-_ADDRESS_KINDS = frozenset({_K.FUNCTION_DECL, _K.CXX_METHOD, _K.FUNCTION_TEMPLATE})
-_REFERENCE_EXPRESSIONS = frozenset({_K.DECL_REF_EXPR, _K.MEMBER_REF_EXPR})
-_TRANSPARENT = frozenset({_K.UNEXPOSED_EXPR, _K.PAREN_EXPR})
 _CASTS = frozenset({
     _K.CSTYLE_CAST_EXPR, _K.CXX_STATIC_CAST_EXPR, _K.CXX_REINTERPRET_CAST_EXPR,
     _K.CXX_CONST_CAST_EXPR, _K.CXX_FUNCTIONAL_CAST_EXPR, _K.CXX_DYNAMIC_CAST_EXPR,
@@ -92,9 +97,6 @@ _TYPED_OPERANDS = _CASTS | {_K.COMPOUND_LITERAL_EXPR}
 _EMPTY_PARAMETERS = re.compile(r"\(void\)")
 # The exception specification at the end of a function type spelling.
 _EXCEPTION_SPECIFICATION = re.compile(r"\s+(noexcept(\([^)]*\))?|throw\(\))$")
-# The name of an operator (`operator()`, `operator=`, `operator new`), and
-# not a function whose name starts with the word (`operatorSelect`).
-_OPERATOR_NAME = re.compile(r"operator(?![A-Za-z0-9_])")
 _B = cx.BinaryOperator
 _COMPARISONS = frozenset({_B.Cmp, _B.LT, _B.GT, _B.LE, _B.GE, _B.EQ, _B.NE, _B.LAnd, _B.LOr})
 # What a pointer to a slot can do (`_Collector.address_taken`).
@@ -130,14 +132,6 @@ class SlotFacts:
     from_instances: SlotFacts | None = None
 
 
-def _kind(cursor: cx.Cursor) -> cx.CursorKind | None:
-    """The kind of *cursor*, or None for a kind that the binding does not know."""
-    try:
-        return cursor.kind
-    except ValueError:
-        return None
-
-
 def _place(cursor: cx.Cursor) -> tuple[str, int, int] | None:
     place = cursor.location
     if place.file is None:
@@ -161,64 +155,6 @@ def _same(a: cx.Cursor, b: cx.Cursor) -> bool:
     calls had a child with its hash and kind.
     """
     return a == b or _node_key(a) == _node_key(b)
-
-
-def _unwrap(expression: cx.Cursor) -> cx.Cursor:
-    while _kind(expression) in _TRANSPARENT:
-        children = list(expression.get_children())
-        if len(children) != 1:
-            break
-        expression = children[0]
-    return expression
-
-
-def _callee(expression: cx.Cursor) -> cx.Cursor:
-    """The expression under the parentheses, the implicit casts and the `*` or `&` of a callee."""
-    expression = _unwrap(expression)
-    while _kind(expression) == _K.UNARY_OPERATOR:
-        children = list(expression.get_children())
-        if len(children) != 1:
-            break
-        expression = _unwrap(children[0])
-    return expression
-
-
-def _has_callee(call: cx.Cursor) -> bool:
-    """*call* has a callee: its first child.  A construction has none: each child is an argument."""
-    children = list(call.get_children())
-    return bool(children) and len(children) == len(list(call.get_arguments())) + 1
-
-
-def _direct_function(call: cx.Cursor) -> cx.Cursor | None:
-    """The function that *call* names, or None for a call through a value.
-
-    WHY not ``referenced`` alone: libclang gives the callee of the inner
-    call for `pick(a)(5)` and for `table[i](4)` with an ``operator[]``,
-    thus such an indirect call was a direct call of `pick` (review of
-    phase 5a).  A call names its function when its callee is a reference
-    to it.  The callee is the first child; an operator in operator syntax
-    (`a = b`, `a(x)`, `a[i]`) has the reference among the operands.  A
-    construction has no callee.  libclang gives no ``referenced`` for a
-    function name in parentheses (`(h)(5)`, `(*h)(6)`, `(&h)(7)`, as a macro
-    writes `(fn)(args)`): the callee tells it there.
-    """
-    function = call.referenced
-    kind = _kind(function) if function is not None else None
-    if kind == _K.CONSTRUCTOR:
-        return function
-    children = list(call.get_children())
-    if kind not in _FUNCTIONS:
-        if not _has_callee(call):
-            return None
-        callee = _callee(children[0])
-        named = callee.referenced if _kind(callee) in _REFERENCE_EXPRESSIONS else None
-        return named if named is not None and _kind(named) in _ADDRESS_KINDS else None
-    named = children if _OPERATOR_NAME.match(function.spelling) else children[:1]
-    for node in named:
-        node = _callee(node)
-        if _kind(node) in _REFERENCE_EXPRESSIONS and node.referenced == function:
-            return function
-    return None
 
 
 def _member_operator_syntax(call: cx.Cursor, function: cx.Cursor) -> bool:
@@ -1587,13 +1523,17 @@ def _is_expression(cursor: cx.Cursor) -> bool:
     return kind is not None and kind.is_expression()
 
 
-def _ends_before(cursor: cx.Cursor, place: cx.SourceLocation) -> bool:
-    """*cursor* ends at or before *place*, in the same file."""
-    end = cursor.extent.end
-    return (
-        end.file is not None and place.file is not None
-        and end.file.name == place.file.name and end.offset <= place.offset
-    )
+def _is_variable_size(expression: cx.Cursor, declaration: cx.Cursor) -> bool:
+    """*expression*, which is no initializer, can be the size of an array that the program evaluates.
+
+    The type part starts before the name, and a size after it.  In a macro
+    expansion the two have the place of the name: there the expression is
+    a size only when the variable is an array of a variable length.  Limit:
+    for a declaration that one macro writes, the walk keeps the type part of
+    such an array too, and leaves out the size in a pointer to such an array.
+    """
+    start, name = expression.extent.start.offset, declaration.location.offset
+    return start > name or (start == name and declaration.type.get_canonical().kind == _T.VARIABLEARRAY)
 
 
 def _children(cursor: cx.Cursor) -> Iterator[cx.Cursor]:
@@ -1602,19 +1542,19 @@ def _children(cursor: cx.Cursor) -> Iterator[cx.Cursor]:
     An expression that only names a type (`__typeof__(handlers[0]) tmp =
     h2;`, `decltype(g_cb) local`, `(__typeof__(x))v`) or that is not
     evaluated (`sizeof`) gives no fact: it gave false flows and escapes
-    (review of phase 5a).  The type part of a declaration ends before the
-    name of the declaration.  Limit: in a macro expansion each node has the
-    place of the expansion, thus the type part of a declaration that one
-    macro writes stays in the walk.
+    (review of phase 5a).  Of the expressions of a declaration, the
+    program evaluates the initializer, which the compiler tells
+    (``initializer_of``), and the size of an array of a variable length.
     """
     kind = _kind(cursor)
     if kind in _UNEVALUATED:
         return iter(())
     if kind in _DECLARATORS:
-        place = cursor.location
+        children = list(cursor.get_children())
+        initializer = initializer_of(cursor, [child for child in children if _is_expression(child)])
         return iter([
-            child for child in cursor.get_children()
-            if not (_is_expression(child) and _ends_before(child, place))
+            child for child in children
+            if child is initializer or not _is_expression(child) or _is_variable_size(child, cursor)
         ])
     if kind in _TYPE_NAMES:
         return iter([child for child in cursor.get_children() if not _is_expression(child)])
