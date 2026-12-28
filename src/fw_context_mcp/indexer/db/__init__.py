@@ -147,6 +147,7 @@ __all__ = [
     "rebuild_full_text",
     "rebuild_macros_fts",
     "record_claims",
+    "refresh_statistics",
     "refs_for_symbol",
     "release_files",
     "release_ref_producer",
@@ -217,6 +218,7 @@ from ._connection import (
     get_db_schema_version,
     open_db,
     open_db_readonly,
+    refresh_statistics,
     transaction,
 )
 from ._embeddings import (

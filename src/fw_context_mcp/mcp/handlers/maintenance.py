@@ -63,6 +63,7 @@ from ...indexer.db import (
     get_memory_regions,
     make_analysis_summary,
     open_db,
+    refresh_statistics,
     row_format_effect,
     row_format_is_newer,
     row_format_is_older,
@@ -3548,7 +3549,7 @@ def reindex_file(
     # The index lock for the whole operation, as a manual index run holds
     # it (see index_owner.owned_by_operation): the choice of the builds,
     # every build, the graph, analysis and embedding phases, and the
-    # optimize.  The builds are read under the lock: a `db delete` could
+    # statistics.  The builds are read under the lock: a `db delete` could
     # remove one between the read and the lock.
     try:
         with index_owner.owned_by_operation(db_path.parent, log.info):
@@ -3569,13 +3570,13 @@ def reindex_file(
             finally:
                 # Best-effort statistics refresh after the write.  Runs
                 # through the executor so it serializes with other queries.
-                def _optimize(conn, _ch):
-                    conn.execute("PRAGMA optimize")
+                def _refresh(conn, _ch):
+                    refresh_statistics(conn)
 
                 try:
-                    executor.execute_sync(_optimize, builds[0]["config_hash"])
+                    executor.execute_sync(_refresh, builds[0]["config_hash"])
                 except sqlite3.Error:
-                    pass
+                    log.warning("ANALYZE failed: queries of the call graph can be slow", exc_info=True)
     except IndexRunLocked as exc:
         return _index_held_answer(
             exc, "reindex_file", str(target),

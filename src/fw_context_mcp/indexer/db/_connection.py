@@ -659,3 +659,23 @@ class ConnectionCache:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+
+
+def refresh_statistics(conn: sqlite3.Connection) -> None:
+    """Make the statistics of the query planner again, from all rows of each index.
+
+    WHY not ``PRAGMA optimize``: it reads only a sample from the start of an
+    index.  The index of ``refs`` on the caller starts with the references
+    that have no caller (``from_usr`` is NULL), thousands of equal keys.  The
+    sample saw only these rows, and the statistics said 1588 rows for each
+    caller.  The true mean was 27.  The planner then did not use the index,
+    and each step of a call graph query read each reference of the build: 147 s
+    for a query that takes 0.1 s with the true statistics.
+
+    WHY a full ``ANALYZE`` is acceptable: it reads the indexes, and only a
+    table with no index as a whole.  It took 0.7 s on a database of 4.5 GB.
+
+    WHY a caller reports an error as a warning: the index stays correct, but
+    with wrong statistics a query can take minutes.
+    """
+    conn.execute("ANALYZE")

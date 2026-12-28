@@ -4,7 +4,7 @@ Within one project only a writer that holds the index lock writes the
 index.  Before, `fw-context search`, `db list`, `db stats`, `export` and
 `watch status` opened the index with `open_db`, which runs the schema
 migrations: after an upgrade of fw-context they migrated the index beside
-an index run.  The daemon ran PRAGMA optimize (it can write) while a manual
+an index run.  The daemon refreshed the statistics (it writes) while a manual
 run held the index.
 """
 from __future__ import annotations

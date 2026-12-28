@@ -1186,7 +1186,7 @@ class TestTheMaintenanceAfterARun:
         with caplog.at_level(logging.WARNING, logger="fw_context_mcp.mcp.daemon"):
             daemon_mod._optimize_db(tmp_path)
 
-        warnings = [r for r in caplog.records if "PRAGMA optimize" in r.getMessage()]
+        warnings = [r for r in caplog.records if "ANALYZE" in r.getMessage()]
         assert warnings and warnings[0].exc_info is not None, "the error must reach the log of the daemon"
 
 

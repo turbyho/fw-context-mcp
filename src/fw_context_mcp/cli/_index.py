@@ -940,15 +940,17 @@ def _post_index_optimize(
     detected_system: str | None,
     args: argparse.Namespace,
 ) -> None:
-    """Run PRAGMA optimize and update the global project registry."""
+    """Refresh the statistics of the query planner and update the global project registry."""
     try:
         import sqlite3 as _sqlite3
 
+        from ..indexer.db import refresh_statistics
+
         _opt_conn = _sqlite3.connect(str(db_path))
-        _opt_conn.execute("PRAGMA optimize")
+        refresh_statistics(_opt_conn)
         _opt_conn.close()
     except _sqlite3.Error:
-        log.debug("PRAGMA optimize failed for %s", db_path, exc_info=True)
+        log.warning("ANALYZE failed for %s: queries of the call graph can be slow", db_path, exc_info=True)
 
     from ..config.global_db import (
         open_global_db,

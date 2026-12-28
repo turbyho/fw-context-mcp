@@ -1433,7 +1433,7 @@ def _remove_markers_of_run(db_dir: Path, run: _IndexRun) -> None:
 
 
 def _optimize_db(db_dir: Path) -> None:
-    """Run PRAGMA optimize to shrink the WAL file and defragment indexes.
+    """Refresh the statistics of the query planner (``refresh_statistics``).
 
     Deliberately uses a writable ``open_db`` (whitelisted write path):
     this is a rare maintenance operation outside the request path, and
@@ -1452,13 +1452,13 @@ def _optimize_db(db_dir: Path) -> None:
     warning is sufficient.
 
     WHY the index lock: within one project each writer holds it, and the
-    optimize can write (ANALYZE).  A manual run that took the lock when
+    refresh writes them.  A manual run that took the lock when
     the background run ended got ``database is locked`` in the store of a
     unit.  The daemon takes the lock only when it is free, and skips the
-    optimize when another process holds it: the maintenance can wait for
+    refresh when another process holds it: the maintenance can wait for
     the next run.
     """
-    from ..indexer.db import open_db
+    from ..indexer.db import open_db, refresh_statistics
     from ..indexer.db._locking import IndexRunLocked, index_run_lock
 
     db_path = db_dir / "index.db"
@@ -1469,16 +1469,16 @@ def _optimize_db(db_dir: Path) -> None:
             try:
                 conn = open_db(db_path, skip_integrity_check=True)
             except (sqlite3.Error, OSError):
-                log.warning("Cannot open the database for PRAGMA optimize", exc_info=True)
+                log.warning("Cannot open the database for ANALYZE", exc_info=True)
                 return
             try:
-                conn.execute("PRAGMA optimize")
+                refresh_statistics(conn)
             except (sqlite3.Error, ValueError, TypeError, RuntimeError, AttributeError):
-                log.debug("PRAGMA optimize failed", exc_info=True)
+                log.warning("ANALYZE failed: queries of the call graph can be slow", exc_info=True)
             finally:
                 conn.close()
     except IndexRunLocked:
-        log.debug("Another process holds the index: no PRAGMA optimize")
+        log.debug("Another process holds the index: no ANALYZE")
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

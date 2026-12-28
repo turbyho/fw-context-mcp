@@ -84,7 +84,7 @@ def _reached_slots_sql() -> str:
 # is the smallest.  The rows of one unit keep their count: the two calls of
 # one macro expansion are two sites.
 # WHY the `+` of `+u.unit`: it keeps the planner off the index of the unit.
-# With no statistics (after the migration, before `PRAGMA optimize`) the
+# With no statistics (after the migration, before the `ANALYZE`) the
 # planner read that index for MIN, once for each row: 40 000 sites took
 # 51 s.  The index of the file finds the rows of the place.  A row of the
 # written code needs no look: no key is smaller than ''.
